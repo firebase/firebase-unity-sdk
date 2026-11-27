@@ -20,8 +20,7 @@ files by the packager (see `firebase-unity-packager`).
 ## Prerequisites
 
 - Everything in the [C++ SDK prerequisites](https://github.com/firebase/firebase-cpp-sdk/blob/main/README.md#prerequisites)
-  (CMake, Python 3, OpenSSL unless using BoringSSL, Android SDK/NDK for Android,
-  Xcode for iOS/tvOS/macOS).
+  (CMake, Python 3, Android SDK/NDK for Android, Xcode for iOS/tvOS/macOS).
 - **SWIG 4.x** (`brew install swig` / `sudo apt install swig`). If CMake cannot
   find it, pass `--swig_dir=$(swig -swiglib)`.
 - **Unity Editor 2022.3 LTS or newer** (the minimum supported by the SDK). The
@@ -92,19 +91,6 @@ previously included external (`flatbuffers.cmake`) and the wrong patch is
 applied. The main build continues; only errors after
 `Building external project dependencies...` matter.
 
-### Linux toolchain gotchas (Debian/Ubuntu with GCC 15, OpenSSL 3.x)
-
-- **`cannot find -lzstd` when linking `FirebaseCppApp-<ver>.so`**: system
-  OpenSSL 3.x's `pkg-config --static --libs openssl` includes `-lzstd`, but
-  only the `libzstd1` runtime is installed. Fix: `sudo apt install
-  libzstd-dev`, or without root
-  `mkdir -p ~/tmp/zstd-shim && ln -s /usr/lib/x86_64-linux-gnu/libzstd.so.1
-  ~/tmp/zstd-shim/libzstd.so && export LIBRARY_PATH=~/tmp/zstd-shim`.
-- **`--use_boringssl` fails with `-Werror=discarded-qualifiers` in
-  `crypto/fipsmodule/bcm.c`**: the pinned BoringSSL (`fips-20220613`) does not
-  compile with GCC 15. CI's ubuntu-22.04 toolchain is fine; locally use
-  system OpenSSL instead.
-
 Output: `<platform>_unity/firebase_unity-<version>-<Platform>.zip`, e.g.
 `macos_unity/firebase_unity-14.1.0-Darwin.zip`,
 `linux_unity/firebase_unity-14.1.0-Linux.zip`,
@@ -140,7 +126,6 @@ exclusive.
 | `--device=device` / `--device=simulator` | iOS/tvOS/Android: build only that flavor (default: both). |
 | `--architecture=<arch>` (repeatable) | iOS device `arm64`; iOS simulator `arm64`/`x86_64`; Android `armeabi-v7a,arm64-v8a,x86,x86_64`; macOS `x86_64,arm64`. |
 | `--cmake_extras=-DCMAKE_BUILD_TYPE=Debug` (repeatable) | Extra CMake args, e.g. debug symbols for attaching a debugger to the Editor. |
-| `--use_boringssl` | Build with BoringSSL instead of system OpenSSL (CI Linux uses this). |
 | `--clean_build` | Delete `<platform>_unity/` first. **Required whenever you switch the C++ SDK revision**: the downloaded externals (curl, zlib, ...) under `<platform>_unity/bin/external/` are pinned per C++ revision and a stale cache fails at configure time (e.g. `Could NOT find Libpsl` from a newer curl). |
 | `--verbose` | `CMAKE_VERBOSE_MAKEFILE=1`. |
 | `--gen_documentation_zip` | Also emit `documentation_sources.zip` (used by the docs pipeline). |
@@ -169,7 +154,7 @@ to C# XML docs by `swig_commenter.py` (see `cmake/firebase_swig.cmake`), so
 of which checks out `firebase-cpp-sdk` next to the Unity repo and runs e.g.:
 
 ```bash
-python scripts/build_scripts/build_zips.py --gha --platform=linux --use_boringssl=true \
+python scripts/build_scripts/build_zips.py --gha --platform=linux \
   --unity_root=$UNITY_ROOT_DIR --apis=<csv> --gen_documentation_zip
 ```
 

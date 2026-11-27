@@ -83,10 +83,6 @@ jobs:
         run: |
           pip install -r scripts/gha/requirements.txt
 
-      - name: Install OpenSSL (Linux)
-        run: |
-          sudo apt install openssl
-
       - id: unity_setup
         uses: ./gha/unity
         timeout-minutes: 30
@@ -107,7 +103,7 @@ jobs:
         run: |
           # TODO add handling cmake_extras
           CLEAN_APIS=$(echo ${INPUTS_APIS} | tr -d "'" | tr -d "\"")
-          python scripts/build_scripts/build_zips.py --gha --platform=linux --use_boringssl=true --unity_root=$UNITY_ROOT_DIR --apis=${CLEAN_APIS} --gen_documentation_zip
+          python scripts/build_scripts/build_zips.py --gha --platform=linux --unity_root=$UNITY_ROOT_DIR --apis=${CLEAN_APIS} --gen_documentation_zip
         env:
           INPUTS_APIS: ${{ inputs.apis }}
       

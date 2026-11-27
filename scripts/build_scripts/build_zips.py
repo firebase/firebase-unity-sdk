@@ -114,7 +114,6 @@ flags.DEFINE_multi_string(
 flags.DEFINE_multi_string('cmake_extras', None,
                           "Any extra arguments wants to pass into cmake.")
 flags.DEFINE_bool("clean_build", False, "Whether to clean the build folder")
-flags.DEFINE_bool("use_boringssl", False, "Build with BoringSSL instead of openSSL.")
 flags.DEFINE_bool("verbose", False, "If verbose, cmake build with DCMAKE_VERBOSE_MAKEFILE=1")
 flags.DEFINE_string("swig_dir", None, "If pass in swig dir directly rather than find swig by cmake")
 flags.DEFINE_bool("gen_documentation_zip", False, "Also generate a zip file containing files to document")
@@ -806,10 +805,9 @@ def main(argv):
   if FLAGS.cmake_extras:
     cmake_setup_args.extend(FLAGS.cmake_extras)
 
-  if FLAGS.use_boringssl:
-    cmake_setup_args.append("-DFIREBASE_USE_BORINGSSL=ON")
-  else:
-    cmake_setup_args.append("-DFIREBASE_USE_BORINGSSL=OFF")
+  # Always use BoringSSL on desktop (keeps compatibility with older C++ SDK
+  # revisions that still gate BoringSSL behind FIREBASE_USE_BORINGSSL).
+  cmake_setup_args.append("-DFIREBASE_USE_BORINGSSL=ON")
 
   if is_ios_build() or is_tvos_build():
     cmake_setup_args.extend(get_ios_or_tvos_args(source_path))
