@@ -120,7 +120,10 @@ namespace Firebase.Storage.Internal {
                   using (var memoryStream = new MemoryStream()) {
                     await DownloadToStreamAsync(memoryStream, maxDownloadSizeBytes)
                         .ConfigureAwait(false);
-                    return memoryStream.ToArray();
+                    // With a known length the stream's buffer is exactly the result (see
+                    // DownloadToStreamAsync), so hand it over instead of copying it.
+                    byte[] result = memoryStream.GetBuffer();
+                    return result.Length == memoryStream.Length ? result : memoryStream.ToArray();
                   }
                 },
                 _storageTask.CancellationToken);
@@ -249,7 +252,8 @@ namespace Firebase.Storage.Internal {
       _storageTask.TransitionToInProgress();
 
       int restarts = 0;
-      var buffer = new byte[BufferSize];
+      byte[] buffer = null;
+      var memoryStream = destination as MemoryStream;
       while (true) {
         using (ResumableDownloadStream source =
             await OpenStreamAsync(ownsStorageTask: false).ConfigureAwait(false)) {
@@ -260,14 +264,26 @@ namespace Firebase.Storage.Internal {
                   $"Streamed file size ({totalBytes} bytes) exceeded maximum allowed size " +
                   $"of {maxDownloadSizeBytes} bytes.");
             }
-            if (destination is MemoryStream memoryStream &&
-                totalBytes > memoryStream.Capacity && totalBytes <= int.MaxValue) {
+            // GetBytesAsync of a known length: size the result once and read straight into it,
+            // so the bytes are neither copied through a transfer buffer nor again by ToArray().
+            byte[] exact = null;
+            if (memoryStream != null && totalBytes > 0 && totalBytes <= int.MaxValue) {
               memoryStream.Capacity = (int)totalBytes;
+              memoryStream.SetLength(totalBytes);
+              exact = memoryStream.GetBuffer();
+            } else if (buffer == null) {
+              buffer = new byte[BufferSize];
             }
 
-            while (true) {
-              int read = await source.ReadAsync(buffer, 0, buffer.Length, default)
-                  .ConfigureAwait(false);
+            while (exact == null || source.Position < exact.Length) {
+              int read = exact != null
+                  ? await source.ReadAsync(
+                      exact,
+                      (int)source.Position,
+                      (int)Math.Min(BufferSize, exact.Length - source.Position),
+                      default).ConfigureAwait(false)
+                  : await source.ReadAsync(buffer, 0, buffer.Length, default)
+                      .ConfigureAwait(false);
               if (read <= 0) {
                 break;
               }
@@ -279,7 +295,13 @@ namespace Firebase.Storage.Internal {
               // Outside the retry step: a destination error propagates unchanged. Synchronous
               // Write avoids Mono/IL2CPP POSIX BeginWrite ThreadPool bounces on the worker thread.
               _storageTask.ThrowIfCanceled();
-              destination.Write(buffer, 0, read);
+              if (exact == null) {
+                destination.Write(buffer, 0, read);
+              }
+            }
+            if (exact != null) {
+              // Only shortens the result, and only if the server sent less than it announced.
+              memoryStream.SetLength(source.Position);
             }
             _storageTask.MarkCompleted();
             return;
