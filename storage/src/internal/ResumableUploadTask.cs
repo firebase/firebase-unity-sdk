@@ -16,15 +16,20 @@
 
 using System;
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Firebase.Storage.Internal {
   /// <summary>
-  /// Implements the Google Cloud Storage adaptive resumable upload protocol
-  /// (start -> query -> chunked upload with adaptive 256KB..32MB chunks -> finalize).
+  /// Implements the Google Cloud Storage resumable upload protocol. A source of known length
+  /// that can be re-read from an offset (byte array, file, seekable stream) is sent as one
+  /// streamed request after the start request (start -> upload, finalize); any other stream is
+  /// sent in adaptive chunks (start -> chunked upload with 256KB..32MB chunks -> finalize).
+  /// Either way a failed request is followed by a query for the committed offset.
   /// </summary>
   internal sealed class ResumableUploadTask {
     // Chunk scaling bounds (256 KB -> 32 MB) match the Firebase Android SDK's UploadTask
@@ -48,7 +53,14 @@ namespace Firebase.Storage.Internal {
     private Uri _sessionUri;
     // Chunk buffer, grown as the chunk size scales up. Chunks are sequential, so one buffer per
     // upload suffices; ArrayPool<byte>.Shared would not pool anything above 1 MB on Unity's BCL.
+    // The single-request path reads the source through it 256 KB at a time.
     private byte[] _chunkBuffer;
+    // The caller's array for PutBytesAsync, which the single-request path writes from directly.
+    private byte[] _sourceBytes;
+    // Held by a single-request body while it reads the source: the HTTP stack may still be
+    // unwinding the body of an abandoned request when the next request starts, and both would
+    // otherwise move _stream and fill _chunkBuffer at the same time.
+    private readonly SemaphoreSlim _sourceGate = new SemaphoreSlim(1, 1);
 
     internal ResumableUploadTask(
         StorageReference reference,
@@ -101,6 +113,7 @@ namespace Firebase.Storage.Internal {
           cancelToken,
           previousSessionUri,
           controller);
+      uploadTask._sourceBytes = bytes;
       return uploadTask.RunAsync();
     }
 
@@ -236,6 +249,14 @@ namespace Firebase.Storage.Internal {
         ReportProgress();
       }
 
+      if (_stream.CanSeek) {
+        // The length is known and the source can be re-read from any offset, so everything that
+        // is left goes out as one request.
+        return await UploadRemainderAsync(
+            backoff, bytesUploaded, Math.Max(0, _stream.Length - _streamBaseOffset))
+            .ConfigureAwait(false);
+      }
+
       int currentChunkSize = PreferredChunkSize;
       byte[] lookaheadByte = new byte[1];
       bool hasLookahead = false;
@@ -272,10 +293,7 @@ namespace Firebase.Storage.Internal {
             bytesInChunk += read;
           }
           if (!reachedEof) {
-            long totalByteCount = _uploadState.TotalByteCount;
-            if (totalByteCount >= 0 && (chunkStartOffset + bytesInChunk) >= totalByteCount) {
-              reachedEof = true;
-            } else if (bytesInChunk == currentChunkSize) {
+            if (bytesInChunk == currentChunkSize) {
               // Peek one byte so a stream of unknown length can mark its last chunk as final.
               int peekRead;
               if (syncFileRead) {
@@ -414,6 +432,121 @@ namespace Firebase.Storage.Internal {
       }
     }
 
+    // Known-length path: sends everything from bytesUploaded up to totalLength as one streamed
+    // "upload, finalize" request. If that request fails, stalls or is cut short by a pause, asks
+    // the server how much it committed and sends one more request for the remainder.
+    private async Task<StorageMetadata> UploadRemainderAsync(
+        RetryBackoff backoff,
+        long bytesUploaded,
+        long totalLength) {
+      StorageException offsetMismatchError = null;
+      while (true) {
+        long uploadOffset = bytesUploaded;
+        long bytesToSend = totalLength - uploadOffset;
+        string uploadCommand = bytesToSend > 0 ? "upload, finalize" : "finalize";
+        string responseBody = null;
+        bool offsetMismatch = false;
+        Exception sourceError = null;
+
+        bool sent = await _storageTask.RunAttemptAsync(
+            async watchdog => {
+              HttpResponseMessage response;
+              // Cancelled by the watchdog (stall, pause, cancel) or by the body itself when
+              // reading the source fails.
+              using (var abort = CancellationTokenSource.CreateLinkedTokenSource(watchdog.Token))
+              using (var request = new HttpRequestMessage(HttpMethod.Post, _sessionUri)) {
+                await StorageHttpClient.SetStorageRequestHeaders(request, _app).ConfigureAwait(false);
+                request.Headers.TryAddWithoutValidation("X-Goog-Upload-Protocol", "resumable");
+                request.Headers.TryAddWithoutValidation("X-Goog-Upload-Command", uploadCommand);
+                request.Headers.TryAddWithoutValidation(
+                    "X-Goog-Upload-Offset", uploadOffset.ToString());
+                var content = new SourceContent(this, uploadOffset, bytesToSend, watchdog, abort);
+                request.Content = content;
+                try {
+                  response = await StorageHttpClient.Client.SendAsync(
+                      request, HttpCompletionOption.ResponseContentRead, abort.Token)
+                      .ConfigureAwait(false);
+                } catch (Exception) when (content.SourceError != null) {
+                  // Reading the source failed. The HTTP stack reports the aborted body as a
+                  // cancellation or wraps the error in an HttpRequestException, both of which
+                  // the retry step would absorb; this is a local error, so rethrow it below.
+                  sourceError = content.SourceError;
+                  return;
+                }
+              }
+              int statusCode = (int)response.StatusCode;
+              _logger.LogMessage(LogLevel.Verbose,
+                  $"Upload {uploadCommand} offset={uploadOffset} bytes={bytesToSend} -> {statusCode}");
+              if (StorageHttpClient.IsSuccessOrResumeIncomplete(statusCode)) {
+                responseBody = await StorageHttpClient.ReadResponseContentSafeAsync(response)
+                    .ConfigureAwait(false);
+                response.Dispose();
+                return;
+              }
+              StorageException error = await StorageHttpClient.CreateExceptionAsync(response)
+                  .ConfigureAwait(false);
+              if (statusCode == 400 && offsetMismatchError == null) {
+                // A 400 can mean the server committed more of an aborted request than we think;
+                // re-synchronize with one query before treating it as fatal.
+                offsetMismatchError = error;
+                offsetMismatch = true;
+                return;
+              }
+              throw error;
+            },
+            backoff,
+            _logger,
+            $"Upload at offset {uploadOffset}").ConfigureAwait(false);
+
+        if (sourceError != null) {
+          ExceptionDispatchInfo.Capture(sourceError).Throw();
+        }
+        if (sent && !offsetMismatch) {
+          _uploadState.BytesTransferred = totalLength;
+          return await CompleteAsync(responseBody).ConfigureAwait(false);
+        }
+
+        // Ask the server how much it has committed and send the remainder from there.
+        SessionQueryResult recovery = await QuerySessionAsync(backoff).ConfigureAwait(false);
+        if (recovery.IsFinal) {
+          _uploadState.BytesTransferred = totalLength;
+          return await CompleteAsync(recovery.ResponseBody).ConfigureAwait(false);
+        }
+        if (offsetMismatch && recovery.ServerOffset == uploadOffset) {
+          // The offsets agree, so the 400 was a genuine rejection.
+          throw offsetMismatchError;
+        }
+        if (recovery.ServerOffset > totalLength) {
+          throw new StorageException(
+              StorageException.ErrorUnknown,
+              0,
+              "Upload stream ended before reaching the server-reported offset.");
+        }
+
+        _logger.LogMessage(LogLevel.Debug,
+            $"Server reports {recovery.ServerOffset} bytes received; resynchronizing.");
+        if (recovery.ServerOffset > uploadOffset) {
+          // The request delivered bytes before it ended, so the link works: forget earlier
+          // failures, as the chunked path does when a chunk commits.
+          backoff.Reset();
+          if (!offsetMismatch) {
+            offsetMismatchError = null;
+          }
+        }
+        bytesUploaded = recovery.ServerOffset;
+      }
+    }
+
+    // Progress of the single-request path, reported as bytes are written to the request. It only
+    // moves forward: after a resync to a lower committed offset the reported value holds until
+    // the upload passes it again.
+    private void ReportBytesWritten(long bytesWritten) {
+      if (bytesWritten > _uploadState.BytesTransferred) {
+        _uploadState.BytesTransferred = bytesWritten;
+        ReportProgress();
+      }
+    }
+
     private byte[] GetChunkBuffer(int size) {
       if (_chunkBuffer == null || _chunkBuffer.Length < size) {
         _chunkBuffer = new byte[size];
@@ -545,15 +678,6 @@ namespace Firebase.Storage.Internal {
       if (serverOffset >= chunkStartOffset && serverOffset <= chunkStartOffset + bytesInChunk) {
         return (int)(serverOffset - chunkStartOffset);
       }
-      if (_stream.CanSeek) {
-        if (await AdvanceStreamToOffsetAsync(0, serverOffset).ConfigureAwait(false) < serverOffset) {
-          throw new StorageException(
-              StorageException.ErrorUnknown,
-              0,
-              "Upload stream ended before reaching the server-reported offset.");
-        }
-        return -1;
-      }
       long currentStreamOffset = chunkStartOffset + bytesInChunk + (hasLookahead ? 1 : 0);
       if (serverOffset >= currentStreamOffset) {
         long reachedOffset = await AdvanceStreamToOffsetAsync(currentStreamOffset, serverOffset)
@@ -618,6 +742,117 @@ namespace Firebase.Storage.Internal {
 
     private void ReportProgress() {
       _transferStateUpdater.Report();
+    }
+
+    /// <summary>
+    /// Request body of the single-request path: <c>count</c> bytes of the source starting at
+    /// upload offset <c>offset</c>, streamed into the request 256 KB at a time (written straight
+    /// from the caller's array for PutBytesAsync) rather than buffered. Like
+    /// <see cref="WatchdogByteArrayContent" /> it writes in slices and notifies the
+    /// <see cref="StallWatchdog" /> after each; it also reports progress after every 256 KB.
+    /// </summary>
+    private sealed class SourceContent : HttpContent {
+      private readonly ResumableUploadTask _owner;
+      private readonly long _offset;
+      private readonly long _count;
+      private readonly StallWatchdog _watchdog;
+      private readonly CancellationTokenSource _abort;
+      private readonly CancellationToken _token;
+
+      internal SourceContent(
+          ResumableUploadTask owner,
+          long offset,
+          long count,
+          StallWatchdog watchdog,
+          CancellationTokenSource abort) {
+        _owner = owner;
+        _offset = offset;
+        _count = count;
+        _watchdog = watchdog;
+        _abort = abort;
+        _token = abort.Token;
+      }
+
+      /// <summary>
+      /// The error that reading the caller's stream or file raised, if any. It is a local
+      /// failure and must reach the caller as is, never be retried as a transport failure.
+      /// </summary>
+      internal Exception SourceError { get; private set; }
+
+      protected override async Task SerializeToStreamAsync(
+          Stream stream,
+          TransportContext context) {
+        await _owner._sourceGate.WaitAsync(_token).ConfigureAwait(false);
+        try {
+          long sent = 0;
+          while (sent < _count) {
+            int pieceSize = (int)Math.Min(PreferredChunkSize, _count - sent);
+            byte[] piece = _owner._sourceBytes;
+            int pieceStart = 0;
+            if (piece != null) {
+              pieceStart = (int)(_offset + sent);
+            } else {
+              piece = _owner.GetChunkBuffer(pieceSize);
+              await ReadSourceAsync(piece, _offset + sent, pieceSize).ConfigureAwait(false);
+            }
+            for (int written = 0; written < pieceSize;) {
+              int slice = Math.Min(WatchdogByteArrayContent.SliceSize, pieceSize - written);
+              await stream.WriteAsync(piece, pieceStart + written, slice, _token)
+                  .ConfigureAwait(false);
+              written += slice;
+              _watchdog.Touch();
+            }
+            sent += pieceSize;
+            _owner.ReportBytesWritten(_offset + sent);
+          }
+        } finally {
+          _owner._sourceGate.Release();
+        }
+      }
+
+      // Fills buffer with the count source bytes at upload offset sourceOffset. The watchdog is
+      // suspended meanwhile, so a slow source is never mistaken for a stalled connection.
+      private async Task ReadSourceAsync(byte[] buffer, long sourceOffset, int count) {
+        Stream source = _owner._stream;
+        _watchdog.Disarm();
+        try {
+          // Each request starts at its own offset, and the HTTP stack may ask for the body again.
+          long position = _owner._streamBaseOffset + sourceOffset;
+          if (source.Position != position) {
+            source.Seek(position, SeekOrigin.Begin);
+          }
+          for (int filled = 0; filled < count;) {
+            int read = source is FileStream
+                ? source.Read(buffer, filled, count - filled)
+                : await source.ReadAsync(
+                    buffer, filled, count - filled, _owner._storageTask.CancellationToken)
+                    .ConfigureAwait(false);
+            if (read <= 0) {
+              throw new StorageException(
+                  StorageException.ErrorUnknown,
+                  0,
+                  "Upload stream ended before reaching its reported length.");
+            }
+            filled += read;
+          }
+        } catch (Exception ex) {
+          SourceError = ex;
+          try {
+            // Abort the request: MonoWebRequestHandler would otherwise leave it half sent on
+            // its connection when the body ends early.
+            _abort.Cancel();
+          } catch (ObjectDisposedException) {
+          }
+          throw;
+        } finally {
+          _watchdog.Touch();
+        }
+      }
+
+      protected override bool TryComputeLength(out long length) {
+        length = _count;
+        return true;
+      }
     }
   }
 }

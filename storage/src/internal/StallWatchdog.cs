@@ -102,7 +102,7 @@ namespace Firebase.Storage.Internal {
     // Bytes written between two watchdog touches. Small enough that one slice finishes well
     // inside StallWatchdog.StallTimeout on any usable link (64 KB in 60 s is about 1 KB/s),
     // large enough to keep the number of writes per chunk low.
-    private const int SliceSize = 64 * 1024;
+    internal const int SliceSize = 64 * 1024;
 
     private readonly byte[] _buffer;
     private readonly int _offset;

@@ -155,6 +155,11 @@ namespace Firebase.Sample.Storage {
         TestUploadSeekableStreamFromNonZeroPosition,
         TestGetFileAsyncPreservesExistingFileOnFailure,
         TestUploadMultiChunkAdaptiveAndDownload,
+        TestUploadBytesSingleRequestAndDownload,
+        TestUploadFileSingleRequest,
+        TestUploadSeekableStreamSingleRequest,
+        TestUploadSingleRequestSessionResume,
+        TestUploadZeroLength,
         TestControllerPauseResumeUpload,
         TestControllerPauseResumeDownload,
         TestControllerCancelUpload,
@@ -1162,7 +1167,9 @@ namespace Firebase.Sample.Storage {
     // Upload a 4 MiB pseudo-random payload so the adaptive chunker grows through several chunk
     // sizes (256 KiB -> 512 KiB -> 1 MiB -> 2 MiB) rather than the two 256 KiB chunks the 512 KiB
     // "large" file produces, then download it and compare byte-for-byte. Progress must be
-    // monotonic and finish at the payload length.
+    // monotonic and finish at the payload length. Only a source of unknown length is chunked (a
+    // byte array, file or seekable stream goes out in one request), so the payload is wrapped in
+    // a non-seekable stream.
     async Task TestUploadMultiChunkAdaptiveAndDownload() {
       const int payloadSize = 4 * 1024 * 1024;
       var payload = new byte[payloadSize];
@@ -1172,8 +1179,8 @@ namespace Firebase.Sample.Storage {
 
       long lastReported = -1;
       bool monotonic = true;
-      var metadata = await targetRef.PutBytesAsync(
-          payload,
+      var metadata = await targetRef.PutStreamAsync(
+          new FaultingNonSeekableStream(payload),
           null,
           new StorageProgress<UploadState>(state => {
             if (state.BytesTransferred < lastReported) {
@@ -1200,8 +1207,170 @@ namespace Firebase.Sample.Storage {
       await targetRef.DeleteAsync();
     }
 
-    // Payload for the controller tests: a few 256 KB chunks, so that the gate below falls between
-    // two chunks while keeping CI transfer time short.
+    // Payload for the single-request upload tests: 36 pieces of 256 KiB, which all travel in one
+    // request because the length of the source is known.
+    private const int SINGLE_REQUEST_PAYLOAD_SIZE = 9 * 1024 * 1024;
+
+    // Runs upload (which must report to the progress object it is given) and verifies that
+    // progress never went backwards, arrived on the main thread and ended at expected.Length,
+    // then that GetBytesAsync, limited to exactly the object size, returns bytes with the same
+    // SHA-256.
+    private async Task UploadAndVerifyHashAsync(
+        StorageReference targetRef,
+        byte[] expected,
+        Func<IProgress<UploadState>, Task<StorageMetadata>> upload) {
+      var probe = new ProgressProbe<UploadState>(state => state.BytesTransferred, MainThreadId);
+      StorageMetadata metadata = await upload(probe);
+      AssertEq("metadata.SizeBytes", metadata.SizeBytes, (long)expected.Length);
+      AssertEq("upload progress regressions", probe.Regressions, 0);
+      AssertEq("upload progress callbacks off the main thread", probe.OffMainThread, 0);
+      AssertEq("final reported BytesTransferred", probe.Last, (long)expected.Length);
+
+      byte[] downloaded = await targetRef.GetBytesAsync(expected.Length);
+      AssertEq("downloaded.Length", downloaded.Length, expected.Length);
+      AssertEq("downloaded SHA-256", Sha256(downloaded), Sha256(expected));
+    }
+
+    // Upload 9 MiB from a byte array and download it again. GetBytesAsync must still fail when
+    // maxDownloadSizeBytes is smaller than the object.
+    async Task TestUploadBytesSingleRequestAndDownload() {
+      byte[] payload = MakePayload(0x9B17E5, SINGLE_REQUEST_PAYLOAD_SIZE);
+      var targetRef = FirebaseStorage.DefaultInstance.GetReference(
+          "this_is_a/test_path/to_a/single_request_bytes.bin");
+      await UploadAndVerifyHashAsync(
+          targetRef, payload, progress => targetRef.PutBytesAsync(payload, null, progress));
+
+      bool tooLarge = false;
+      try {
+        await targetRef.GetBytesAsync(payload.Length - 1);
+      } catch (IndexOutOfRangeException) {
+        tooLarge = true;
+      }
+      Assert("GetBytesAsync faults when maxDownloadSizeBytes < object size", tooLarge);
+      await targetRef.DeleteAsync();
+    }
+
+    // Upload 9 MiB from a local file and download it again.
+    async Task TestUploadFileSingleRequest() {
+      const string filename = "single_request_file.bin";
+      byte[] payload = MakePayload(0x9F11E, SINGLE_REQUEST_PAYLOAD_SIZE);
+      if (!Directory.Exists(persistentDataPath)) {
+        Directory.CreateDirectory(persistentDataPath);
+      }
+      string localPath = Path.Combine(persistentDataPath, filename);
+      File.WriteAllBytes(localPath, payload);
+      var targetRef = FirebaseStorage.DefaultInstance.GetReference(
+          "this_is_a/test_path/to_a/" + filename);
+      try {
+        await UploadAndVerifyHashAsync(
+            targetRef, payload, progress => targetRef.PutFileAsync(
+                PathToPersistentDataPathUriString(filename), null, progress));
+      } finally {
+        File.Delete(localPath);
+      }
+      await targetRef.DeleteAsync();
+    }
+
+    // Upload from a seekable stream positioned past its start: everything from that position to
+    // the end (35 whole 256 KiB pieces and a partial one) must arrive, and nothing before it.
+    async Task TestUploadSeekableStreamSingleRequest() {
+      const int skippedBytes = 4321;
+      byte[] source = MakePayload(0x95EEC, SINGLE_REQUEST_PAYLOAD_SIZE);
+      byte[] expected = new byte[source.Length - skippedBytes];
+      Buffer.BlockCopy(source, skippedBytes, expected, 0, expected.Length);
+      var targetRef = FirebaseStorage.DefaultInstance.GetReference(
+          "this_is_a/test_path/to_a/single_request_stream.bin");
+      using (var stream = new MemoryStream(source, writable: false)) {
+        stream.Position = skippedBytes;
+        await UploadAndVerifyHashAsync(
+            targetRef, expected, progress => targetRef.PutStreamAsync(stream, null, progress));
+      }
+      await targetRef.DeleteAsync();
+    }
+
+    // Seekable read-only stream over a byte array that throws an IOException once failAfterBytes
+    // have been read. Used to interrupt a single-request upload with a local read error.
+    private sealed class FaultingSeekableStream : MemoryStream {
+      private readonly long failAfterBytes;
+
+      public FaultingSeekableStream(byte[] data, long failAfterBytes)
+          : base(data, writable: false) {
+        this.failAfterBytes = failAfterBytes;
+      }
+
+      // MemoryStream.ReadAsync is implemented on top of this virtual Read.
+      public override int Read(byte[] buffer, int offset, int count) {
+        if (Position >= failAfterBytes) {
+          throw new IOException("Simulated upload stream failure.");
+        }
+        return base.Read(buffer, offset, (int)Math.Min(count, failAfterBytes - Position));
+      }
+    }
+
+    // Interrupt a single-request upload with a read error from the caller's stream after 1 MiB.
+    // The error must surface as the stream's own IOException (it is not a transport failure, so
+    // it is not retried) and leave the session open; resuming from the captured UploadSessionUri
+    // must then complete the object.
+    async Task TestUploadSingleRequestSessionResume() {
+      var targetRef = FirebaseStorage.DefaultInstance.GetReference(
+          "this_is_a/test_path/to_a/single_request_resume.bin");
+      byte[] payload = MakeControllerTestPayload(0x5E5510);
+      const long failAfter = 4 * FIRST_CHUNK_SIZE;
+
+      Uri capturedSessionUri = null;
+      long writtenBeforeFault = 0;
+      bool faulted = false;
+      try {
+        await targetRef.PutStreamAsync(
+            new FaultingSeekableStream(payload, failAfter),
+            null,
+            new StorageProgress<UploadState>(state => {
+              if (state.UploadSessionUri != null) {
+                capturedSessionUri = state.UploadSessionUri;
+              }
+              writtenBeforeFault = Math.Max(writtenBeforeFault, state.BytesTransferred);
+            }));
+      } catch (IOException e) {
+        faulted = true;
+        AssertEq("IOException.Message", e.Message, "Simulated upload stream failure.");
+      }
+      Assert("interrupted upload faulted with the stream's IOException", faulted);
+      Assert("capturedSessionUri != null", capturedSessionUri != null);
+      AssertEq("bytes written before the fault", writtenBeforeFault, failAfter);
+
+      var probe = new ProgressProbe<UploadState>(state => state.BytesTransferred, MainThreadId);
+      var resumedMetadata = await targetRef.PutBytesAsync(
+          payload, null, probe, default, capturedSessionUri);
+      AssertEq("resumedMetadata.SizeBytes", resumedMetadata.SizeBytes, (long)payload.Length);
+      AssertEq("resumed progress regressions", probe.Regressions, 0);
+      AssertEq("final resumed BytesTransferred", probe.Last, (long)payload.Length);
+
+      byte[] downloaded = await targetRef.GetBytesAsync(0);
+      AssertEq("downloaded SHA-256", Sha256(downloaded), Sha256(payload));
+      await targetRef.DeleteAsync();
+    }
+
+    // A zero-length upload (a start request and an empty "finalize" request) must complete from
+    // a byte array and from a seekable stream, and the empty object must download.
+    async Task TestUploadZeroLength() {
+      var targetRef = FirebaseStorage.DefaultInstance.GetReference(
+          "this_is_a/test_path/to_a/zero_length.bin");
+      var probe = new ProgressProbe<UploadState>(state => state.BytesTransferred, MainThreadId);
+      StorageMetadata metadata = await targetRef.PutBytesAsync(new byte[0], null, probe);
+      AssertEq("bytes metadata.SizeBytes", metadata.SizeBytes, 0L);
+      AssertEq("final reported BytesTransferred", probe.Last, 0L);
+      byte[] downloaded = await targetRef.GetBytesAsync(0);
+      AssertEq("downloaded.Length", downloaded.Length, 0);
+
+      using (var empty = new MemoryStream(new byte[0], writable: false)) {
+        metadata = await targetRef.PutStreamAsync(empty);
+      }
+      AssertEq("stream metadata.SizeBytes", metadata.SizeBytes, 0L);
+      await targetRef.DeleteAsync();
+    }
+
+    // Payload for the controller tests: eight 256 KB pieces, so that the gates below fall on a
+    // piece boundary inside the upload while keeping CI transfer time short.
     private const int CONTROLLER_TEST_PAYLOAD_SIZE = 2 * 1024 * 1024;
 
     private byte[] MakeControllerTestPayload(int seed) {
@@ -1225,9 +1394,11 @@ namespace Firebase.Sample.Storage {
     }
 
     // Read-only, seekable stream over a byte array whose reads block once gateAfterBytes have been
-    // handed out, until Open() is called. The upload engine fills each chunk from the source before
-    // sending it, so a gate just past the first 256 KB chunk lets a test act (pause, cancel) while
-    // the first chunk has been committed and the second cannot start, independent of network speed.
+    // handed out, until Open() is called. The upload engine streams a seekable source into one
+    // request, reading it 256 KB at a time and reporting progress after each piece is written, so
+    // a gate on a piece boundary lets a test act (pause, cancel) while that request is in flight
+    // with exactly gateAfterBytes written and the next piece unable to start, independent of
+    // network speed.
     private sealed class GatedStream : MemoryStream {
       private readonly long gateAfterBytes;
       private readonly TaskCompletionSource<bool> gate =
@@ -1262,6 +1433,8 @@ namespace Firebase.Sample.Storage {
     }
 
     private const int FIRST_CHUNK_SIZE = 256 * 1024;
+    // Where TestControllerPauseResumeUpload pauses: 1 MiB into the 2 MiB payload.
+    private const int PAUSE_GATE_BYTES = 4 * FIRST_CHUNK_SIZE;
 
     // Polls until condition holds or the timeout elapses; returns whether it held.
     private async Task<bool> WaitUntilAsync(Func<bool> condition, int timeoutMs) {
@@ -1272,34 +1445,40 @@ namespace Firebase.Sample.Storage {
       return condition();
     }
 
-    // Pause an upload after its first chunk committed (the source is gated so the second chunk
+    // Pause an upload once 1 MiB of it has been written (the source is gated so the next piece
     // cannot start), verify it stays parked with no further progress, resume it, and verify the
-    // object round-trips byte-for-byte.
+    // object round-trips byte-for-byte. Pausing cuts the request short, so the engine has to ask
+    // the server what it committed and send the rest in a second request; whatever that offset
+    // is, the progress seen by the caller must never go backwards.
     async Task TestControllerPauseResumeUpload() {
       var payload = MakeControllerTestPayload(0xC0FFEE);
       var targetRef = FirebaseStorage.DefaultInstance.GetReference(
           "this_is_a/test_path/to_a/controller_pause_upload.bin");
       var controller = new StorageController();
       long lastReported = -1;
+      bool monotonic = true;
       var progress = new StorageProgress<UploadState>(state => {
+        if (state.BytesTransferred < lastReported) {
+          monotonic = false;
+        }
         lastReported = state.BytesTransferred;
       });
 
       Assert("controller.IsInProgress before start", !controller.IsInProgress);
-      var source = new GatedStream(payload, FIRST_CHUNK_SIZE + 1);
+      var source = new GatedStream(payload, PAUSE_GATE_BYTES);
       var uploadTask = targetRef.PutStreamAsync(source, null, progress, default, null, controller);
       Assert("controller.Reference", controller.Reference != null &&
              controller.Reference.Path == targetRef.Path);
 
-      Assert("first chunk committed", await WaitUntilAsync(
-          () => lastReported >= FIRST_CHUNK_SIZE || uploadTask.IsCompleted, 60000));
+      Assert("1 MiB written", await WaitUntilAsync(
+          () => lastReported >= PAUSE_GATE_BYTES || uploadTask.IsCompleted, 60000));
       Assert("upload still pending at the gate", !uploadTask.IsCompleted);
       Assert("controller.Pause()", controller.Pause());
       Assert("controller.IsPaused", controller.IsPaused);
       Assert("controller.IsInProgress while paused", controller.IsInProgress);
       Assert("Pause() while paused returns false", !controller.Pause());
 
-      // Let the engine run into the pause gate; it must not send the next chunk.
+      // Let the engine run into the pause gate; it must not send the next piece.
       source.Open();
       long bytesWhilePaused = lastReported;
       await Task.Delay(1500);
@@ -1311,12 +1490,14 @@ namespace Firebase.Sample.Storage {
       var metadata = await uploadTask;
       AssertEq("metadata.SizeBytes", metadata.SizeBytes, (long)payload.Length);
       AssertEq("final BytesTransferred", lastReported, (long)payload.Length);
+      Assert("upload progress monotonic across pause and resume", monotonic);
       Assert("!controller.IsPaused after completion", !controller.IsPaused);
       Assert("!controller.IsInProgress after completion", !controller.IsInProgress);
       Assert("Pause() after completion returns false", !controller.Pause());
 
       byte[] downloaded = await targetRef.GetBytesAsync(0);
       Assert("downloaded bytes identical", BytesIdentical(payload, downloaded));
+      AssertEq("downloaded SHA-256", Sha256(downloaded), Sha256(payload));
       await targetRef.DeleteAsync();
     }
 
@@ -1375,14 +1556,14 @@ namespace Firebase.Sample.Storage {
     }
 
     // Cancel an upload through the controller (no CancellationToken involved) after its first
-    // chunk committed and verify the task ends Canceled, exactly as it would with a token.
+    // 256 KB were written and verify the task ends Canceled, exactly as it would with a token.
     async Task TestControllerCancelUpload() {
       var payload = MakeControllerTestPayload(0xCA7CE1);
       var targetRef = FirebaseStorage.DefaultInstance.GetReference(
           "this_is_a/test_path/to_a/controller_cancel_upload.bin");
       var controller = new StorageController();
       long lastReported = -1;
-      var source = new GatedStream(payload, FIRST_CHUNK_SIZE + 1);
+      var source = new GatedStream(payload, FIRST_CHUNK_SIZE);
       var uploadTask = targetRef.PutStreamAsync(
           source,
           null,
@@ -1390,7 +1571,7 @@ namespace Firebase.Sample.Storage {
           default,
           null,
           controller);
-      Assert("first chunk committed", await WaitUntilAsync(
+      Assert("first 256 KB written", await WaitUntilAsync(
           () => lastReported >= FIRST_CHUNK_SIZE || uploadTask.IsCompleted, 60000));
       Assert("upload still pending at the gate", !uploadTask.IsCompleted);
       Assert("controller.Cancel()", controller.Cancel());
@@ -1641,21 +1822,21 @@ namespace Firebase.Sample.Storage {
     }
 
     // Verify mid-transfer CancellationToken cancellation transitions the task to IsCanceled
-    // (!IsFaulted). The source is gated after the first chunk so the cancellation always lands
-    // while the upload is in progress.
+    // (!IsFaulted). The source is gated after the first 256 KB so the cancellation always lands
+    // while the upload request is in flight.
     async Task TestRealMidTransferCancelation() {
       var targetRef = FirebaseStorage.DefaultInstance.GetReference(
           "this_is_a/test_path/to_a/token_cancel_upload.bin");
       var payload = MakeControllerTestPayload(0x7E57);
       using (var cts = new System.Threading.CancellationTokenSource()) {
         long lastReported = -1;
-        var source = new GatedStream(payload, FIRST_CHUNK_SIZE + 1);
+        var source = new GatedStream(payload, FIRST_CHUNK_SIZE);
         var uploadTask = targetRef.PutStreamAsync(
             source,
             null,
             new StorageProgress<UploadState>(state => { lastReported = state.BytesTransferred; }),
             cts.Token);
-        Assert("first chunk committed", await WaitUntilAsync(
+        Assert("first 256 KB written", await WaitUntilAsync(
             () => lastReported >= FIRST_CHUNK_SIZE || uploadTask.IsCompleted, 60000));
         Assert("upload still pending at the gate", !uploadTask.IsCompleted);
         cts.Cancel();
