@@ -79,21 +79,40 @@ namespace Firebase.Internal {
     private const long ChunkedRequestContent = -1;
     private const int ReadWouldBlock = -2;
     private const int ReadErrorOrCanceled = -1;
+    // HttpTryWriteRequestBodyInternal result: the transport stopped consuming the request body
+    // (early or completed response). Not an error: the writer stops and the response headers
+    // report the outcome. Any other negative result is a failure or cancellation.
+    private const int WriteClosed = -2;
 
     private const int EventRequestSpaceAvailable = 1;
     private const int EventResponseHeadersReady = 2;
     private const int EventResponseBodyAvailable = 3;
 
-    // Structured native error classes returned by HttpGetErrorClassInternal (S4).
+    // Structured native error classes returned by HttpGetErrorClassInternal.
     private const int ErrorClassNone = 0;
     private const int ErrorClassCanceled = 1;
+    // DNS, refused, reset, unreachable, TLS handshake or record failure, mid-transfer drop.
     private const int ErrorClassConnect = 2;
-    private const int ErrorClassTls = 3;
+    // Peer certificate or host name verification failed.
+    private const int ErrorClassCertificate = 3;
     private const int ErrorClassTimeout = 4;
     private const int ErrorClassOther = 5;
+    // Rejected before any network I/O: bad header, method, URL scheme, content length, proxy URL.
+    private const int ErrorClassInvalidRequest = 6;
 
     private const int FallbackMaxConnectionsPerServer = 16;
     private const int CopyBufferSize = 64 * 1024;
+    private const int MaxRedirects = 10;
+
+    // Request headers that are not forwarded when a redirect changes scheme, host or port.
+    private static readonly HashSet<string> CredentialHeaders =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+          "Authorization",
+          "Proxy-Authorization",
+          "Cookie",
+          "X-Firebase-AppCheck",
+          "x-goog-api-key"
+        };
 
     // Store an OperationSlot holding a WeakReference<NativeOperationState> plus a waiter-refcounted
     // StrongPin. While an async caller is actively awaiting EventPumpLoop (SendNativeAsync,
@@ -119,21 +138,31 @@ namespace Firebase.Internal {
     internal FirebaseHttpMessageHandler() {
     }
 
-    internal static bool IsNativeTransportActive => EnsureNativeTransportAvailable();
+    /// <summary>
+    /// Test hook. When true, sends use the managed <see cref="HttpClientHandler" /> fallback even
+    /// if the native library is present.
+    /// </summary>
+    internal static volatile bool ForceManagedForTesting;
+
+    internal static bool IsNativeTransportActive =>
+        !ForceManagedForTesting && EnsureNativeTransportAvailable();
 
     /// <summary>
-    /// Returns true if <paramref name="ex" /> represents or wraps a TLS / certificate failure
-    /// that must not be blindly retried.
+    /// Returns true if <paramref name="ex" /> is or wraps a failure reported by the native
+    /// transport that a retry cannot fix: the peer certificate or host name did not verify
+    /// (<see cref="FirebaseHttpCertificateException" />), or the request was rejected before any
+    /// network I/O (<see cref="FirebaseHttpInvalidRequestException" />).
     /// </summary>
-    internal static bool IsTlsFailure(Exception ex) {
+    internal static bool IsNonRetryableFailure(Exception ex) {
       Exception current = ex;
       while (current != null) {
-        if (current is System.Security.Authentication.AuthenticationException) {
+        if (current is FirebaseHttpCertificateException ||
+            current is FirebaseHttpInvalidRequestException) {
           return true;
         }
         if (current is AggregateException agg) {
           foreach (Exception inner in agg.InnerExceptions) {
-            if (IsTlsFailure(inner)) {
+            if (IsNonRetryableFailure(inner)) {
               return true;
             }
           }
@@ -164,7 +193,7 @@ namespace Firebase.Internal {
       }
       cancellationToken.ThrowIfCancellationRequested();
 
-      if (!EnsureNativeTransportAvailable()) {
+      if (ForceManagedForTesting || !EnsureNativeTransportAvailable()) {
         return SendViaManagedFallbackAsync(request, cancellationToken);
       }
       return SendNativeAsync(request, cancellationToken);
@@ -360,7 +389,107 @@ namespace Firebase.Internal {
       }
     }
 
+    // One request/response exchange on the native transport.
+    private struct NativeHop {
+      public HttpResponseMessage Response;
+      // Raw value of the first Location response header, or null. Taken from the native header
+      // block so that redirect resolution does not depend on System.Net.Http's typed header
+      // parsing.
+      public string Location;
+    }
+
+    // The native transport delivers a 3xx as an ordinary response; redirects are followed here.
     private static async Task<HttpResponseMessage> SendNativeAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken) {
+      int redirects = 0;
+      while (true) {
+        NativeHop hop = await SendNativeOnceAsync(request, cancellationToken).ConfigureAwait(false);
+        HttpRequestMessage next = CreateRedirectRequest(
+            request, (int)hop.Response.StatusCode, hop.Location);
+        if (next == null) {
+          return hop.Response;
+        }
+        // Releases the abandoned hop's native operation together with its unread response body.
+        hop.Response.Dispose();
+        if (++redirects > MaxRedirects) {
+          throw new HttpRequestException(
+              $"The HTTP request was redirected more than {MaxRedirects} times.");
+        }
+        request = next;
+      }
+    }
+
+    /// <summary>
+    /// Returns the request for the next hop when a response with <paramref name="statusCode" />
+    /// and <paramref name="location" /> is a redirect that may be followed, or null when the
+    /// response must be returned to the caller as it is. <paramref name="request" /> is never
+    /// modified.
+    /// </summary>
+    internal static HttpRequestMessage CreateRedirectRequest(
+        HttpRequestMessage request,
+        int statusCode,
+        string location) {
+      bool keepMethodAndBody = statusCode == 307 || statusCode == 308;
+      if (!keepMethodAndBody && statusCode != 301 && statusCode != 302 && statusCode != 303) {
+        return null;
+      }
+      HttpContent content = request.Content;
+      if (keepMethodAndBody && content != null && content.Headers.ContentLength != 0) {
+        // The body has been consumed and cannot be sent again.
+        return null;
+      }
+      Uri origin = request.RequestUri;
+      if (string.IsNullOrWhiteSpace(location) ||
+          !Uri.TryCreate(origin, location, out Uri target)) {
+        return null;
+      }
+      bool targetIsHttps = string.Equals(
+          target.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+      if (!targetIsHttps &&
+          !string.Equals(target.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)) {
+        return null;
+      }
+      if (!targetIsHttps &&
+          string.Equals(origin.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) {
+        return null;
+      }
+      if (!string.IsNullOrEmpty(target.UserInfo)) {
+        return null;
+      }
+
+      HttpMethod method = request.Method;
+      if (!keepMethodAndBody && method != HttpMethod.Get && method != HttpMethod.Head) {
+        method = HttpMethod.Get;
+      }
+      bool originChanged =
+          !string.Equals(origin.Scheme, target.Scheme, StringComparison.OrdinalIgnoreCase) ||
+          !string.Equals(origin.Host, target.Host, StringComparison.OrdinalIgnoreCase) ||
+          origin.Port != target.Port;
+
+      var next = new HttpRequestMessage(method, target) {
+        Version = request.Version,
+        // 301, 302 and 303 continue without a body; 307 and 308 get here only with an absent or
+        // zero-length one.
+        Content = keepMethodAndBody ? content : null
+      };
+      foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers) {
+        if (originChanged && CredentialHeaders.Contains(header.Key)) {
+          continue;
+        }
+        if (!keepMethodAndBody &&
+            string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) {
+          continue;
+        }
+        next.Headers.TryAddWithoutValidation(header.Key, header.Value);
+      }
+      foreach (KeyValuePair<string, object> property in request.Properties) {
+        next.Properties[property.Key] = property.Value;
+      }
+      return next;
+    }
+
+    private static async Task<NativeHop> SendNativeOnceAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken) {
       HttpContent requestContent = request.Content;
@@ -382,8 +511,8 @@ namespace Firebase.Internal {
           contentLength);
 
       var opState = new NativeOperationState(handle);
-      // Strongly pin opState across SendNativeAsync so suspended async continuations stay rooted
-      // while awaiting headers even for unreferenced `async void` callers.
+      // Strongly pin opState across SendNativeOnceAsync so suspended async continuations stay
+      // rooted while awaiting headers even for unreferenced `async void` callers.
       opState.PinWaiter();
       // Register in ActiveOperations BEFORE starting or checking the event pump so EventPumpLoop's
       // idle exit under PumpLock can never race past an active request.
@@ -424,10 +553,11 @@ namespace Firebase.Internal {
           cancellationToken.ThrowIfCancellationRequested();
 
           string rawHeaders = AppUtil.HttpGetResponseHeadersInternal(handle);
-          HttpResponseMessage response = BuildHttpResponseMessage(
-              request, opState, statusCode, rawHeaders, cancellationToken);
+          var hop = new NativeHop();
+          hop.Response = BuildHttpResponseMessage(
+              request, opState, statusCode, rawHeaders, cancellationToken, out hop.Location);
           GC.KeepAlive(opState);
-          return response;
+          return hop;
         } catch (Exception ex) {
           sendCancelReg.Dispose();
           opState.AbortAndRelease();
@@ -459,12 +589,19 @@ namespace Firebase.Internal {
           TaskScheduler.Default);
     }
 
+    // Faults only when the caller's own content throws (stream I/O, watchdog). When the transport
+    // stops taking the body (early response, failure, released operation) the upload just ends:
+    // the response headers or the native error report the outcome.
     private static async Task StreamRequestBodyAsync(
         NativeOperationState opState,
         HttpContent content,
         CancellationToken cancellationToken) {
       using (var requestStream = new NativeRequestWriteStream(opState, cancellationToken)) {
-        await content.CopyToAsync(requestStream).ConfigureAwait(false);
+        try {
+          await content.CopyToAsync(requestStream).ConfigureAwait(false);
+        } catch (Exception) when (requestStream.TransportStoppedWriting) {
+          return;
+        }
         requestStream.Finish();
       }
     }
@@ -492,26 +629,40 @@ namespace Firebase.Internal {
           throw CreateTransportException(errorClass, err, cancellationToken);
         }
 
-        if (uploadTask != null && !uploadTask.IsCompleted) {
-          Task finished = await Task.WhenAny(waitTask, uploadTask).ConfigureAwait(false);
-          if (finished == uploadTask && uploadTask.IsFaulted && uploadTask.Exception != null) {
-            // Give native headers one quick poll in case the server already sent an HTTP 4xx/5xx
-            // response that caused the upload pipe to close.
-            int racedStatus = opState.PollResponseHeaders();
-            if (racedStatus > 0) {
-              return racedStatus;
-            }
-            opState.CancelNativeOnly();
-            throw uploadTask.Exception.GetBaseException();
-          }
-          if (finished == uploadTask && uploadTask.IsCanceled) {
-            opState.CancelNativeOnly();
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new TaskCanceledException(uploadTask);
-          }
-        } else {
+        if (uploadTask == null || uploadTask.Status == TaskStatus.RanToCompletion) {
+          // No upload, or it ended (complete, or the transport closed the write side): keep
+          // waiting for headers or a native failure.
           await waitTask.ConfigureAwait(false);
+          continue;
         }
+        if (!uploadTask.IsCompleted) {
+          await Task.WhenAny(waitTask, uploadTask).ConfigureAwait(false);
+        }
+        if (uploadTask.IsFaulted && uploadTask.Exception != null) {
+          opState.CancelNativeOnly();
+          throw uploadTask.Exception.GetBaseException();
+        }
+        if (uploadTask.IsCanceled) {
+          opState.CancelNativeOnly();
+          cancellationToken.ThrowIfCancellationRequested();
+          throw new TaskCanceledException(uploadTask);
+        }
+      }
+    }
+
+    // Exception that identifies a native error class, or null when the class has none.
+    private static Exception CreateErrorClassException(int errorClass, string message) {
+      switch (errorClass) {
+        case ErrorClassCertificate:
+          return new FirebaseHttpCertificateException(message);
+        case ErrorClassInvalidRequest:
+          return new FirebaseHttpInvalidRequestException(message);
+        case ErrorClassTimeout:
+          return new TimeoutException(message);
+        case ErrorClassConnect:
+          return new IOException(message);
+        default:
+          return null;
       }
     }
 
@@ -522,21 +673,10 @@ namespace Firebase.Internal {
       string msg = string.IsNullOrEmpty(errorMessage)
           ? "Native HTTP transport request failed."
           : errorMessage;
-      switch (errorClass) {
-        case ErrorClassCanceled:
-          return new TaskCanceledException(msg, null, cancellationToken);
-        case ErrorClassTls:
-          return new HttpRequestException(
-              msg, new System.Security.Authentication.AuthenticationException(msg));
-        case ErrorClassTimeout:
-          return new HttpRequestException(msg, new TimeoutException(msg));
-        case ErrorClassConnect:
-          return new HttpRequestException(msg, new IOException(msg));
-        case ErrorClassNone:
-        case ErrorClassOther:
-        default:
-          return new HttpRequestException(msg);
+      if (errorClass == ErrorClassCanceled) {
+        return new TaskCanceledException(msg, null, cancellationToken);
       }
+      return new HttpRequestException(msg, CreateErrorClassException(errorClass, msg));
     }
 
     private static HttpResponseMessage BuildHttpResponseMessage(
@@ -544,7 +684,9 @@ namespace Firebase.Internal {
         NativeOperationState opState,
         int statusCode,
         string packedHeaders,
-        CancellationToken sendCancellationToken) {
+        CancellationToken sendCancellationToken,
+        out string location) {
+      location = null;
       var response = new HttpResponseMessage((HttpStatusCode)statusCode) {
         RequestMessage = request
       };
@@ -571,6 +713,10 @@ namespace Firebase.Internal {
             string name = packedHeaders.Substring(lineStart, tab - lineStart).Trim();
             string value = packedHeaders.Substring(tab + 1, lineEnd - (tab + 1)).Trim('\r', ' ');
             if (!string.IsNullOrEmpty(name)) {
+              if (location == null &&
+                  string.Equals(name, "Location", StringComparison.OrdinalIgnoreCase)) {
+                location = value;
+              }
               if (!response.Headers.TryAddWithoutValidation(name, value)) {
                 responseContent.Headers.TryAddWithoutValidation(name, value);
               }
@@ -869,11 +1015,20 @@ namespace Firebase.Internal {
       private readonly NativeOperationState _op;
       private readonly CancellationToken _token;
       private bool _finished;
+      private volatile bool _transportStoppedWriting;
 
       public NativeRequestWriteStream(NativeOperationState op, CancellationToken token) {
         _op = op;
         _token = token;
       }
+
+      /// <summary>
+      /// True once a write failed because the transport stopped taking the request body (it
+      /// closed the write side, failed, or the operation was released) rather than because the
+      /// caller canceled. Every write from then on throws without reaching the transport, so the
+      /// content stops being pulled.
+      /// </summary>
+      public bool TransportStoppedWriting => _transportStoppedWriting;
 
       public override bool CanRead => false;
       public override bool CanSeek => false;
@@ -923,16 +1078,25 @@ namespace Firebase.Internal {
           while (writtenTotal < count) {
             effectiveToken.ThrowIfCancellationRequested();
             _token.ThrowIfCancellationRequested();
+            if (_transportStoppedWriting) {
+              throw CreateWriteClosedException();
+            }
 
             Task waitTask = _op.WriteSignal.PrepareWait();
             int accepted = _op.TryWriteRequestBody(
                 buffer, offset + writtenTotal, count - writtenTotal);
+            if (accepted == WriteClosed) {
+              // Not a failure of the request: this only unwinds the content's copy loop so the
+              // rest of the body is not read. StreamRequestBodyAsync ends the upload quietly.
+              _transportStoppedWriting = true;
+              throw CreateWriteClosedException();
+            }
             if (accepted < 0) {
               effectiveToken.ThrowIfCancellationRequested();
               _token.ThrowIfCancellationRequested();
-              string err = _op.GetErrorMessage();
-              throw new IOException(
-                  string.IsNullOrEmpty(err) ? "Native HTTP upload stream closed." : err);
+              _transportStoppedWriting = true;
+              throw CreateTransportException(
+                  _op.GetErrorClass(), _op.GetErrorMessage(), effectiveToken);
             }
             writtenTotal += accepted;
             if (writtenTotal < count) {
@@ -951,6 +1115,10 @@ namespace Firebase.Internal {
         } finally {
           _op.UnpinWaiter();
         }
+      }
+
+      private static IOException CreateWriteClosedException() {
+        return new IOException("The HTTP transport stopped reading the request body.");
       }
 
       public override int Read(byte[] buffer, int offset, int count) {
@@ -1164,14 +1332,13 @@ namespace Firebase.Internal {
         int errorClass = _op.GetErrorClass();
         _op.AbortAndRelease();
         string msg = string.IsNullOrEmpty(err) ? "Native HTTP response stream aborted." : err;
-        if (errorClass == ErrorClassTls) {
-          return new IOException(
-              msg, new System.Security.Authentication.AuthenticationException(msg));
-        }
         if (errorClass == ErrorClassCanceled) {
           return new OperationCanceledException(msg, cancellationToken);
         }
-        return new IOException(msg);
+        // Same class mapping as CreateTransportException, under the IOException a stream read
+        // reports.
+        Exception classException = CreateErrorClassException(errorClass, msg);
+        return classException as IOException ?? new IOException(msg, classException);
       }
 
       public override long Seek(long offset, SeekOrigin origin) {
@@ -1193,6 +1360,25 @@ namespace Firebase.Internal {
         }
         base.Dispose(disposing);
       }
+    }
+  }
+
+  /// <summary>
+  /// Inner exception of a native transport failure caused by the peer certificate or host name
+  /// not verifying. Retrying cannot succeed.
+  /// </summary>
+  internal sealed class FirebaseHttpCertificateException :
+      System.Security.Authentication.AuthenticationException {
+    internal FirebaseHttpCertificateException(string message) : base(message) {
+    }
+  }
+
+  /// <summary>
+  /// Inner exception of a request the native transport rejected before any network I/O (bad
+  /// header, method, URL scheme, content length, or proxy URL). Retrying cannot succeed.
+  /// </summary>
+  internal sealed class FirebaseHttpInvalidRequestException : InvalidOperationException {
+    internal FirebaseHttpInvalidRequestException(string message) : base(message) {
     }
   }
 }

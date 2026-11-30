@@ -29,6 +29,7 @@ namespace Firebase.Sample.FirebaseAI
   using System.Net.Http;
   using System.Net;
   using System.Net.Sockets;
+  using System.Runtime.InteropServices;
   using System.Text;
   using System.Threading;
   using System.Threading.Tasks;
@@ -230,6 +231,8 @@ namespace Firebase.Sample.FirebaseAI
         InternalTestNativeHttpFallbackClassification,
         InternalTestNativeHttpLoopbackStreamingAndCancellation,
         InternalTestNativeHttpRedirectsAndMethods,
+        InternalTestNativeHttpErrorMapping,
+        InternalTestNativeHttpForceManaged,
         InternalTestNativeHttpLargeStreamingAndStress,
       };
 
@@ -249,6 +252,16 @@ namespace Firebase.Sample.FirebaseAI
       {
         tests.Add(() => RetryTestWithExponentialBackoff(testMethod.Method.Name, testMethod));
         testNames.Add(testMethod.Method.Name);
+      }
+
+      // The HTTP probes are measurements, not tests: they run instead of the list above, and only
+      // when the FIREBASE_HTTP_PROBES environment variable is set.
+      if (HttpProbesEnabled)
+      {
+        tests.Clear();
+        testNames.Clear();
+        tests.Add(ProbeHttpTlsKeyExchange);
+        testNames.Add(nameof(ProbeHttpTlsKeyExchange));
       }
 
       testRunner = AutomatedTestRunner.CreateTestRunner(
@@ -2350,7 +2363,8 @@ namespace Firebase.Sample.FirebaseAI
 
     // Verifies managed fallback detection unwraps SWIG's 2-level nested TypeInitializationException
     // (AppUtilPINVOKE -> SWIGExceptionHelper -> DllNotFoundException) as well as BadImageFormatException,
-    // confirms the native transport is active on this platform, and validates TLS error classification.
+    // confirms the native transport is active on this platform, and validates which failures are
+    // classified as non-retryable.
     Task InternalTestNativeHttpFallbackClassification()
     {
       bool nativeActive = FirebaseHttpMessageHandler.IsNativeTransportActive;
@@ -2391,14 +2405,27 @@ namespace Firebase.Sample.FirebaseAI
       Assert("TypeInitializationException wrapping unrelated error must not trigger fallback",
           !FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(unrelatedNested));
 
-      // S4: TLS failures wrapped inside HttpRequestException or IOException must be detected.
-      var authEx = new System.Security.Authentication.AuthenticationException("bad cert");
-      Assert("Direct AuthenticationException classified as TLS",
-          FirebaseHttpMessageHandler.IsTlsFailure(authEx));
-      Assert("Wrapped HttpRequestException(AuthenticationException) classified as TLS",
-          FirebaseHttpMessageHandler.IsTlsFailure(new HttpRequestException("tls", authEx)));
-      Assert("Plain IOException must not be classified as TLS",
-          !FirebaseHttpMessageHandler.IsTlsFailure(new IOException("reset")));
+      // Only the two failure types the native transport reports as final are non-retryable. A
+      // plain AuthenticationException (managed path, or TLS failing mid-transfer) stays retryable.
+      var certEx = new FirebaseHttpCertificateException("bad cert");
+      var invalidEx = new FirebaseHttpInvalidRequestException("bad header");
+      var plainAuthEx = new System.Security.Authentication.AuthenticationException("handshake");
+      Assert("Direct certificate failure is non-retryable",
+          FirebaseHttpMessageHandler.IsNonRetryableFailure(certEx));
+      Assert("HttpRequestException wrapping a certificate failure is non-retryable",
+          FirebaseHttpMessageHandler.IsNonRetryableFailure(new HttpRequestException("tls", certEx)));
+      Assert("IOException wrapping an invalid request is non-retryable",
+          FirebaseHttpMessageHandler.IsNonRetryableFailure(new IOException("read", invalidEx)));
+      Assert("AggregateException containing a certificate failure is non-retryable",
+          FirebaseHttpMessageHandler.IsNonRetryableFailure(new AggregateException(
+              new IOException("reset"), new HttpRequestException("tls", certEx))));
+      Assert("Plain AuthenticationException must stay retryable",
+          !FirebaseHttpMessageHandler.IsNonRetryableFailure(
+              new HttpRequestException("tls", plainAuthEx)));
+      Assert("Plain IOException must stay retryable",
+          !FirebaseHttpMessageHandler.IsNonRetryableFailure(new IOException("reset")));
+      Assert("No exception is not a non-retryable failure",
+          !FirebaseHttpMessageHandler.IsNonRetryableFailure(null));
 
       return Task.CompletedTask;
     }
@@ -2591,7 +2618,7 @@ namespace Firebase.Sample.FirebaseAI
     //   3. Idle SSE mid-stream cancellation from Unity main thread + server socket-close assertion.
     //   4. Stalled non-2xx error body cancellation in HttpHelpers.ValidateHttpResponse.
     //   5. Unary ResponseContentRead post-header stall timeout enforcement.
-    //   6. Early 413 response during a 2 MiB upload completing cleanly without hanging.
+    //   6. An early 413 response during a 2 MiB upload returned as a 413, 50 times in a row.
     async Task InternalTestNativeHttpLoopbackStreamingAndCancellation()
     {
       var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -2891,17 +2918,29 @@ namespace Firebase.Sample.FirebaseAI
           Assert($"Unary post-header timeout took too long: {sw.ElapsedMilliseconds}ms", sw.ElapsedMilliseconds < 3000);
         }
 
-        // 6. Early 413 response during a 2 MiB upload completes cleanly without hanging (A2, P1, T5).
+        // 6. An early 413 during a 2 MiB upload is returned as a 413 response every time: the
+        //    transport closing the write side must never surface as an upload exception.
         {
+          const int early413Iterations = 50;
           byte[] bigPayload = new byte[2 * 1024 * 1024];
-          using var req = new HttpRequestMessage(HttpMethod.Put, baseUrl + "/early-413");
-          req.Content = new StreamContent(new MemoryStream(bigPayload));
-          var sw = System.Diagnostics.Stopwatch.StartNew();
-          using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
-          sw.Stop();
-          AssertEq("Early 413 status", (int)resp.StatusCode, 413);
-          Assert($"Early 413 upload took too long: {sw.ElapsedMilliseconds}ms", sw.ElapsedMilliseconds < 3000);
-          DebugLog($"EARLY_413_UPLOAD|status={(int)resp.StatusCode}|ms={sw.ElapsedMilliseconds}");
+          long maxMs = 0;
+          long maxBytesPulled = 0;
+          for (int i = 0; i < early413Iterations; i++)
+          {
+            var body = new MemoryStream(bigPayload);
+            using var req = new HttpRequestMessage(HttpMethod.Put, baseUrl + "/early-413");
+            req.Content = new StreamContent(body);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+            sw.Stop();
+            AssertEq($"Early 413 status (iteration {i})", (int)resp.StatusCode, 413);
+            Assert($"Early 413 upload took too long (iteration {i}): {sw.ElapsedMilliseconds}ms",
+                sw.ElapsedMilliseconds < 3000);
+            maxMs = Math.Max(maxMs, sw.ElapsedMilliseconds);
+            // Logged only: how much the transport pulled depends on socket buffering.
+            if (body.CanRead) maxBytesPulled = Math.Max(maxBytesPulled, body.Position);
+          }
+          DebugLog($"EARLY_413_UPLOAD|iterations={early413Iterations}|status=413|max_ms={maxMs}|max_bytes_pulled={maxBytesPulled}");
         }
       }
       finally
@@ -2910,12 +2949,17 @@ namespace Firebase.Sample.FirebaseAI
       }
     }
 
-    // Cross-platform loopback verification for A1, A3, C1, C3, S3, T4, T5:
+    // Cross-platform loopback verification of methods and of the redirect rules the handler
+    // applies on the native path:
     //   - Zero-length GET stays GET, zero-length HEAD stays HEAD
-    //   - 301/302/303 POST -> GET, 303 HEAD stays HEAD, 307 streamed body rejected
-    //   - Same-origin redirect preserves Authorization; cross-origin strips Auth, Cookie,
-    //     AppCheck, and API key while preserving safe headers
+    //   - 301/302/303 POST -> GET, 303 HEAD stays HEAD; the caller's request is not modified and
+    //     response.RequestMessage is the final request
+    //   - 307 with a body is returned to the caller as a 307 response
+    //   - Same-origin redirect keeps credential headers; cross-origin drops Authorization,
+    //     Proxy-Authorization, Cookie, AppCheck, and API key while keeping other headers
     //   - Redirect target with space is percent-encoded cleanly
+    //   - 10 redirects are followed, an 11th fails
+    //   - https -> http, userinfo, non-http(s) and missing Location are not followed
     async Task InternalTestNativeHttpRedirectsAndMethods()
     {
       var listenerA = new TcpListener(IPAddress.Loopback, 0);
@@ -2934,6 +2978,9 @@ namespace Firebase.Sample.FirebaseAI
       string observedSameAuth = null;
       string observedSpaceTarget = null;
       ParsedLoopbackRequest observedCrossB = null;
+      ParsedLoopbackRequest observedSameOrigin307 = null;
+      int neverTargetRequests = 0;
+      int hopRequests = 0;
 
       Task loopB = Task.Run(async () =>
       {
@@ -3021,6 +3068,31 @@ namespace Firebase.Sample.FirebaseAI
                 {
                   rawResp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 }
+                else if (req.Target == "/never")
+                {
+                  Interlocked.Increment(ref neverTargetRequests);
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nnever";
+                }
+                else if (req.Target == "/same-307")
+                {
+                  rawResp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /same-307-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                else if (req.Target == "/same-307-final")
+                {
+                  observedSameOrigin307 = req;
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsame";
+                }
+                else if (req.Target.StartsWith("/hops/", StringComparison.Ordinal))
+                {
+                  // "/hops/<total>/<index>" redirects to the next index until index reaches total.
+                  Interlocked.Increment(ref hopRequests);
+                  string[] segments = req.Target.Split('/');
+                  int total = int.Parse(segments[2]);
+                  int index = int.Parse(segments[3]);
+                  rawResp = index < total
+                      ? $"HTTP/1.1 302 Found\r\nLocation: /hops/{total}/{index + 1}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                      : "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhops";
+                }
                 else if (req.Target == "/space-redir")
                 {
                   rawResp = "HTTP/1.1 302 Found\r\nLocation: /path with space\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -3082,6 +3154,12 @@ namespace Firebase.Sample.FirebaseAI
           AssertEq("301 POST->GET status", (int)resp.StatusCode, 200);
           AssertEq("301 method", observed301Method, "GET");
           AssertEq("301 same-origin Authorization", observedSameAuth, "Bearer same-secret");
+          // The redirect is followed on a copy: the caller's request keeps its method and URL, and
+          // the response points at the request that was answered.
+          AssertEq("301 caller request method unchanged", req.Method.Method, "POST");
+          AssertEq("301 caller request URL unchanged", req.RequestUri.AbsolutePath, "/post-301");
+          AssertEq("301 response request method", resp.RequestMessage.Method.Method, "GET");
+          AssertEq("301 response request URL", resp.RequestMessage.RequestUri.AbsolutePath, "/after-301");
         }
 
         // 3. 303 POST -> GET and 303 HEAD stays HEAD (A3, C1).
@@ -3097,19 +3175,19 @@ namespace Firebase.Sample.FirebaseAI
           AssertEq("303 HEAD kept as HEAD", observed303HeadMethod, "HEAD");
         }
 
-        // 4. 307 with streamed body fails cleanly (T4).
-        bool caught307 = false;
-        try
+        // 4. 307 with a body cannot be replayed: the 307 response is returned to the caller and the
+        //    Location is not requested.
+        using (var req = new HttpRequestMessage(HttpMethod.Post, baseA + "/body-307"))
         {
-          using var req = new HttpRequestMessage(HttpMethod.Post, baseA + "/body-307");
           req.Content = new StreamContent(new NonSeekableReadStream(Encoding.UTF8.GetBytes("cannot-replay")));
           using var resp = await client.SendAsync(req);
+          AssertEq("307 with body status", (int)resp.StatusCode, 307);
+          Assert("307 with body keeps its Location header",
+              resp.Headers.TryGetValues("Location", out var locations307) &&
+              string.Join(",", locations307).EndsWith("/never", StringComparison.Ordinal));
+          AssertEq("307 with body response request URL", resp.RequestMessage.RequestUri.AbsolutePath, "/body-307");
+          AssertEq("307 with body must not request the Location", neverTargetRequests, 0);
         }
-        catch (HttpRequestException)
-        {
-          caught307 = true;
-        }
-        Assert("307 with streamed body must fail", caught307);
 
         // 5. Redirect target containing a space succeeds (C3).
         using (var resp = await client.GetAsync(baseA + "/space-redir"))
@@ -3118,24 +3196,106 @@ namespace Firebase.Sample.FirebaseAI
           AssertEq("Space redirect target", observedSpaceTarget, "/path%20with%20space");
         }
 
-        // 6. Cross-origin 307 strips Authorization, Cookie, AppCheck, and API key (S3, T5).
-        using (var req = new HttpRequestMessage(HttpMethod.Get, baseA + "/cross-307"))
+        // 6. Cross-origin 307 drops Authorization, Proxy-Authorization, Cookie, AppCheck, and API
+        //    key; the same headers survive a same-origin 307.
+        void AddCredentialHeaders(HttpRequestMessage req)
         {
           req.Headers.TryAddWithoutValidation("Authorization", "Bearer top-secret");
+          req.Headers.TryAddWithoutValidation("Proxy-Authorization", "Basic proxy-secret");
           req.Headers.TryAddWithoutValidation("Cookie", "sid=secret-cookie");
           req.Headers.TryAddWithoutValidation("X-Firebase-AppCheck", "appcheck-secret");
           req.Headers.TryAddWithoutValidation("x-goog-api-key", "apikey-secret");
           req.Headers.TryAddWithoutValidation("X-Safe", "keep-me");
+        }
+        string HeaderOrNull(ParsedLoopbackRequest observed, string name)
+        {
+          return observed.Headers.TryGetValue(name, out string value) ? value : null;
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Get, baseA + "/cross-307"))
+        {
+          AddCredentialHeaders(req);
           using var resp = await client.SendAsync(req);
           AssertEq("Cross-origin 307 status", (int)resp.StatusCode, 200);
           Assert("Cross-origin server B received request", observedCrossB != null);
           Assert("Authorization stripped cross-origin", !observedCrossB.Headers.ContainsKey("Authorization"));
+          Assert("Proxy-Authorization stripped cross-origin", !observedCrossB.Headers.ContainsKey("Proxy-Authorization"));
           Assert("Cookie stripped cross-origin", !observedCrossB.Headers.ContainsKey("Cookie"));
           Assert("AppCheck stripped cross-origin", !observedCrossB.Headers.ContainsKey("X-Firebase-AppCheck"));
           Assert("API key stripped cross-origin", !observedCrossB.Headers.ContainsKey("x-goog-api-key"));
-          AssertEq("Safe header preserved cross-origin",
-              observedCrossB.Headers.TryGetValue("X-Safe", out string safeVal) ? safeVal : null,
-              "keep-me");
+          AssertEq("Safe header preserved cross-origin", HeaderOrNull(observedCrossB, "X-Safe"), "keep-me");
+          Assert("Caller request keeps its credentials", req.Headers.Contains("Authorization"));
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Get, baseA + "/same-307"))
+        {
+          AddCredentialHeaders(req);
+          using var resp = await client.SendAsync(req);
+          AssertEq("Same-origin 307 status", (int)resp.StatusCode, 200);
+          Assert("Same-origin 307 target received request", observedSameOrigin307 != null);
+          AssertEq("Authorization kept same-origin", HeaderOrNull(observedSameOrigin307, "Authorization"), "Bearer top-secret");
+          AssertEq("Proxy-Authorization kept same-origin", HeaderOrNull(observedSameOrigin307, "Proxy-Authorization"), "Basic proxy-secret");
+          AssertEq("Cookie kept same-origin", HeaderOrNull(observedSameOrigin307, "Cookie"), "sid=secret-cookie");
+          AssertEq("AppCheck kept same-origin", HeaderOrNull(observedSameOrigin307, "X-Firebase-AppCheck"), "appcheck-secret");
+          AssertEq("API key kept same-origin", HeaderOrNull(observedSameOrigin307, "x-goog-api-key"), "apikey-secret");
+          AssertEq("Safe header kept same-origin", HeaderOrNull(observedSameOrigin307, "X-Safe"), "keep-me");
+        }
+
+        // 7. Ten redirects are followed; an eleventh fails the request.
+        using (var resp = await client.GetAsync(baseA + "/hops/10/0"))
+        {
+          AssertEq("10 redirects status", (int)resp.StatusCode, 200);
+          AssertEq("10 redirects body", await resp.Content.ReadAsStringAsync(), "hops");
+          AssertEq("10 redirects request count", hopRequests, 11);
+        }
+        bool tooManyRedirects = false;
+        try
+        {
+          using var resp = await client.GetAsync(baseA + "/hops/11/0");
+        }
+        catch (HttpRequestException)
+        {
+          tooManyRedirects = true;
+        }
+        Assert("11 redirects must fail with HttpRequestException", tooManyRedirects);
+
+        // 8. Rules that need an https origin or an unusual Location, checked on the function that
+        //    decides each hop (a loopback server cannot present a trusted certificate).
+        using (var req = new HttpRequestMessage(HttpMethod.Get, "https://origin.example.test/start"))
+        {
+          req.Headers.TryAddWithoutValidation("Authorization", "Bearer pure-secret");
+          Assert("https -> http must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "http://origin.example.test/next") == null);
+          Assert("Location with userinfo must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "https://user:pass@origin.example.test/next") == null);
+          Assert("Non-http(s) Location must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "ftp://origin.example.test/next") == null);
+          Assert("Missing Location must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, null) == null);
+          Assert("304 is not a redirect",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 304, "https://origin.example.test/next") == null);
+
+          HttpRequestMessage sameOrigin =
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "/next?page=2");
+          Assert("https same-origin redirect is followed", sameOrigin != null);
+          AssertEq("https same-origin target", sameOrigin.RequestUri.AbsoluteUri, "https://origin.example.test/next?page=2");
+          Assert("https same-origin keeps Authorization", sameOrigin.Headers.Contains("Authorization"));
+
+          HttpRequestMessage otherPort =
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "https://origin.example.test:8443/next");
+          Assert("https redirect to another port is followed", otherPort != null);
+          Assert("Port change drops Authorization", !otherPort.Headers.Contains("Authorization"));
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Post, "http://origin.example.test/submit"))
+        {
+          req.Content = new StringContent("payload");
+          Assert("308 with a body must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 308, "/moved") == null);
+          HttpRequestMessage upgraded =
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 303, "https://origin.example.test/done");
+          Assert("http -> https is followed", upgraded != null);
+          AssertEq("303 after POST becomes GET", upgraded.Method.Method, "GET");
+          Assert("303 after POST drops the body", upgraded.Content == null);
+          AssertEq("Caller POST keeps its method", req.Method.Method, "POST");
+          Assert("Caller POST keeps its body", req.Content != null);
         }
       }
       finally
@@ -3145,10 +3305,352 @@ namespace Firebase.Sample.FirebaseAI
       }
     }
 
+    // Accept loop shared by the loopback servers below: reads the head of each request and hands
+    // it to handler together with its connection.
+    private static Task RunLoopbackServer(
+        TcpListener listener,
+        CancellationToken stopToken,
+        Func<ParsedLoopbackRequest, TcpClient, NetworkStream, Task> handler)
+    {
+      return Task.Run(async () =>
+      {
+        while (!stopToken.IsCancellationRequested)
+        {
+          TcpClient c;
+          try { c = await listener.AcceptTcpClientAsync().ConfigureAwait(false); } catch { break; }
+          if (stopToken.IsCancellationRequested) { try { c.Close(); } catch { } break; }
+          _ = Task.Run(async () =>
+          {
+            using (c)
+            using (NetworkStream ns = c.GetStream())
+            {
+              try
+              {
+                var req = await ReadFullHttpRequestAsync(ns, readBody: false, stopToken).ConfigureAwait(false);
+                if (req != null) await handler(req, c, ns).ConfigureAwait(false);
+              }
+              catch { }
+            }
+          });
+        }
+      });
+    }
+
+    // Loopback verification of how native error classes surface:
+    //   1. A request the transport rejects before any network I/O (invalid header value) fails
+    //      with FirebaseHttpInvalidRequestException in the chain, is non-retryable, and never
+    //      reaches the server.
+    //   2. A connection reset in the middle of a response body fails with a transport exception
+    //      that stays retryable.
+    async Task InternalTestNativeHttpErrorMapping()
+    {
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      listener.Start();
+      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+      using var stopCts = new CancellationTokenSource();
+      int invalidHeaderRequests = 0;
+
+      Task serverLoop = RunLoopbackServer(listener, stopCts.Token, async (req, c, ns) =>
+      {
+        if (req.Target == "/invalid-header")
+        {
+          Interlocked.Increment(ref invalidHeaderRequests);
+          byte[] resp = Encoding.UTF8.GetBytes(
+              "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+          await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+        }
+        else if (req.Target == "/reset-mid-body")
+        {
+          byte[] resp = Encoding.UTF8.GetBytes(
+              "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n" +
+              "Content-Length: 4096\r\n\r\npartial-body");
+          await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+          await ns.FlushAsync().ConfigureAwait(false);
+          // Give the client time to take the headers and the partial body, then reset the
+          // connection: with a zero linger time Close sends RST instead of FIN.
+          await Task.Delay(200).ConfigureAwait(false);
+          c.LingerState = new LingerOption(true, 0);
+          c.Close();
+        }
+      });
+
+      try
+      {
+        string baseUrl = $"http://127.0.0.1:{port}";
+        using var client = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(10));
+
+        // 1. Invalid header value (a control character) is rejected before any network I/O.
+        Exception invalidEx = null;
+        try
+        {
+          using var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/invalid-header");
+          req.Headers.TryAddWithoutValidation("X-Firebase-Test-Invalid", "bad\u0001value");
+          using var resp = await client.SendAsync(req);
+        }
+        catch (Exception ex)
+        {
+          invalidEx = ex;
+        }
+        Assert("Invalid header value must fail the request", invalidEx != null);
+        DebugLog($"INVALID_REQUEST_CHECK|type={invalidEx.GetType().Name}|inner={invalidEx.InnerException?.GetType().Name}|msg={invalidEx.Message}");
+        Assert("Invalid header value must throw HttpRequestException", invalidEx is HttpRequestException);
+        bool hasInvalidRequestException = false;
+        for (Exception e = invalidEx; e != null; e = e.InnerException)
+        {
+          if (e is FirebaseHttpInvalidRequestException) hasInvalidRequestException = true;
+        }
+        Assert("Invalid header value must carry FirebaseHttpInvalidRequestException", hasInvalidRequestException);
+        Assert("Invalid header value must be non-retryable",
+            FirebaseHttpMessageHandler.IsNonRetryableFailure(invalidEx));
+        AssertEq("Invalid header value must not reach the server", invalidHeaderRequests, 0);
+
+        // 2. Connection reset in the middle of the response body. StorageHttpClient is not visible
+        //    to this assembly, so the retryable side is asserted through IsNonRetryableFailure.
+        int resetStatus = 0;
+        Exception resetEx = null;
+        try
+        {
+          using var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/reset-mid-body");
+          using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+          resetStatus = (int)resp.StatusCode;
+          using var stream = await resp.Content.ReadAsStreamAsync();
+          byte[] buf = new byte[1024];
+          while (await stream.ReadAsync(buf, 0, buf.Length) > 0) { }
+        }
+        catch (Exception ex)
+        {
+          resetEx = ex;
+        }
+        Assert("Connection reset mid-body must fail", resetEx != null);
+        DebugLog($"RESET_MID_BODY_CHECK|status={resetStatus}|type={resetEx.GetType().Name}|inner={resetEx.InnerException?.GetType().Name}|msg={resetEx.Message}");
+        Assert("Connection reset mid-body must be a transport exception",
+            resetEx is IOException || resetEx is HttpRequestException);
+        Assert("Connection reset mid-body must stay retryable",
+            !FirebaseHttpMessageHandler.IsNonRetryableFailure(resetEx));
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listener, port, stopCts, serverLoop);
+      }
+    }
+
+    // FirebaseHttpMessageHandler.ForceManagedForTesting routes the same loopback GET through the
+    // managed HttpClientHandler fallback, and the native transport is back once it is cleared.
+    async Task InternalTestNativeHttpForceManaged()
+    {
+      const string markerValue = "loopback-marker-7f3a";
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      listener.Start();
+      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+      using var stopCts = new CancellationTokenSource();
+
+      Task serverLoop = RunLoopbackServer(listener, stopCts.Token, async (req, c, ns) =>
+      {
+        byte[] resp = Encoding.UTF8.GetBytes(
+            "HTTP/1.1 200 OK\r\nX-Loopback-Marker: " + markerValue +
+            "\r\nContent-Length: 6\r\nConnection: close\r\n\r\nmarker");
+        await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+      });
+
+      // The native path returns content of a type nested in the handler; the managed path does not.
+      bool IsNativeResponse(HttpResponseMessage response)
+      {
+        return response.Content != null &&
+            response.Content.GetType().DeclaringType == typeof(FirebaseHttpMessageHandler);
+      }
+
+      try
+      {
+        string url = $"http://127.0.0.1:{port}/marker";
+        using var client = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(10));
+
+        Assert("Native transport must be active before forcing managed",
+            FirebaseHttpMessageHandler.IsNativeTransportActive);
+        using (var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
+        {
+          AssertEq("Native GET status", (int)resp.StatusCode, 200);
+          Assert("GET must use the native path before forcing managed", IsNativeResponse(resp));
+        }
+
+        FirebaseHttpMessageHandler.ForceManagedForTesting = true;
+        try
+        {
+          Assert("IsNativeTransportActive must be false while managed is forced",
+              !FirebaseHttpMessageHandler.IsNativeTransportActive);
+          using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+          AssertEq("Forced-managed GET status", (int)resp.StatusCode, 200);
+          AssertEq("Forced-managed GET marker header",
+              resp.Headers.TryGetValues("X-Loopback-Marker", out var markers) ? string.Join(",", markers) : null,
+              markerValue);
+          AssertEq("Forced-managed GET body", await resp.Content.ReadAsStringAsync(), "marker");
+          Assert("GET must use the managed path while forced", !IsNativeResponse(resp));
+        }
+        finally
+        {
+          FirebaseHttpMessageHandler.ForceManagedForTesting = false;
+        }
+
+        Assert("Native transport must be active again after the flag is cleared",
+            FirebaseHttpMessageHandler.IsNativeTransportActive);
+        using (var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
+        {
+          AssertEq("Native GET status after clearing the flag", (int)resp.StatusCode, 200);
+          Assert("GET must use the native path after clearing the flag", IsNativeResponse(resp));
+        }
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listener, port, stopCts, serverLoop);
+      }
+    }
+
+    // ---------------------------------------------------------------- HTTP probes
+    // Measurements that need the public internet. They are not in the automated list: Start() runs
+    // them instead of it only when the FIREBASE_HTTP_PROBES environment variable is set.
+
+    private static bool HttpProbesEnabled
+    {
+      get { return !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FIREBASE_HTTP_PROBES")); }
+    }
+
+#if UNITY_EDITOR_LINUX || (UNITY_STANDALONE_LINUX && !UNITY_EDITOR)
+    private const string ProbeLibC = "libc.so.6";
+#elif (UNITY_IOS || UNITY_TVOS) && !UNITY_EDITOR
+    private const string ProbeLibC = "__Internal";
+#else
+    private const string ProbeLibC = "libc";
+#endif
+
+#if UNITY_ANDROID || UNITY_IOS || UNITY_TVOS || UNITY_STANDALONE_OSX || UNITY_STANDALONE_LINUX || UNITY_EDITOR_OSX || UNITY_EDITOR_LINUX
+    [DllImport(ProbeLibC, EntryPoint = "getrusage")]
+    private static extern int GetResourceUsage(int who, IntPtr usage);
+#endif
+
+    // User plus system CPU time this process has used, in seconds (getrusage). Zero on platforms
+    // without getrusage.
+    private static double ProcessCpuSeconds()
+    {
+#if UNITY_ANDROID || UNITY_IOS || UNITY_TVOS || UNITY_STANDALONE_OSX || UNITY_STANDALONE_LINUX || UNITY_EDITOR_OSX || UNITY_EDITOR_LINUX
+      // struct rusage starts with two struct timeval: ru_utime, then ru_stime. tv_sec is pointer
+      // sized. tv_usec is pointer sized too, except on Apple platforms where it is 32 bits plus
+      // padding; its value is below 1e6 and these targets are little endian, so the low 32 bits
+      // are read in both layouts.
+      IntPtr usage = Marshal.AllocHGlobal(512);
+      try
+      {
+        if (GetResourceUsage(0 /* RUSAGE_SELF */, usage) != 0) return 0;
+        int word = IntPtr.Size;
+        double seconds = 0;
+        for (int timeval = 0; timeval < 2; timeval++)
+        {
+          int offset = timeval * 2 * word;
+          long wholeSeconds = word == 8 ? Marshal.ReadInt64(usage, offset) : Marshal.ReadInt32(usage, offset);
+          seconds += wholeSeconds + Marshal.ReadInt32(usage, offset + word) / 1e6;
+        }
+        return seconds;
+      }
+      catch (Exception)
+      {
+        // No libc to bind to, for example a Windows Editor with a mobile build target.
+        return 0;
+      }
+      finally
+      {
+        Marshal.FreeHGlobal(usage);
+      }
+#else
+      return 0;
+#endif
+    }
+
+    // Value of "key=value" in a Cloudflare /cdn-cgi/trace body.
+    private static string TraceValue(string trace, string key)
+    {
+      foreach (string line in trace.Split('\n'))
+      {
+        if (line.StartsWith(key + "=", StringComparison.Ordinal))
+        {
+          return line.Substring(key.Length + 1).Trim();
+        }
+      }
+      return "missing";
+    }
+
+    // Logs the TLS version and key exchange each HTTP client negotiates with a server that offers
+    // a post-quantum hybrid group, one "KEXPROBE|<client>|tls=<v>|kex=<v>" line per client, plus
+    // the CPU and wall time of each fetch as "CPUPROBE|<client>|cpu_s=<v>|wall_ms=<v>".
+    async Task ProbeHttpTlsKeyExchange()
+    {
+      const string traceUrl = "https://www.cloudflare.com/cdn-cgi/trace";
+      var invariant = System.Globalization.CultureInfo.InvariantCulture;
+
+      async Task ProbeClientAsync(string clientName, Func<Task<string>> fetchTrace)
+      {
+        string tls = "error";
+        string kex = "error";
+        string error = "";
+        double cpuBefore = ProcessCpuSeconds();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+          string trace = await fetchTrace();
+          tls = TraceValue(trace, "tls");
+          kex = TraceValue(trace, "kex");
+        }
+        catch (Exception ex)
+        {
+          error = $"|error={ex.GetType().Name}: {ex.Message}";
+        }
+        sw.Stop();
+        double cpuSeconds = ProcessCpuSeconds() - cpuBefore;
+        DebugLog($"KEXPROBE|{clientName}|tls={tls}|kex={kex}{error}");
+        DebugLog($"CPUPROBE|{clientName}|cpu_s={cpuSeconds.ToString("F4", invariant)}|wall_ms={sw.ElapsedMilliseconds}");
+      }
+
+      await ProbeClientAsync("managed", async () =>
+      {
+        using var managedClient = new HttpClient(new HttpClientHandler());
+        return await managedClient.GetStringAsync(traceUrl);
+      });
+
+      // Labelled by what actually carries the request, in case the native library is missing.
+      string nativeName = FirebaseHttpMessageHandler.IsNativeTransportActive ? "native" : "native-unavailable";
+      await ProbeClientAsync(nativeName, async () =>
+      {
+        using var nativeClient = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(30));
+        return await nativeClient.GetStringAsync(traceUrl);
+      });
+
+      await ProbeClientAsync("unitywebrequest", () =>
+      {
+        var tcs = new TaskCompletionSource<string>();
+        UnityWebRequest request = UnityWebRequest.Get(traceUrl);
+        request.SendWebRequest().completed += (_) =>
+        {
+          try
+          {
+            if (request.result == UnityWebRequest.Result.Success)
+            {
+              tcs.TrySetResult(request.downloadHandler.text);
+            }
+            else
+            {
+              tcs.TrySetException(new Exception(request.error));
+            }
+          }
+          finally
+          {
+            request.Dispose();
+          }
+        };
+        return tcs.Task;
+      });
+    }
+
     // Cross-platform large streaming, TLS error classification, and 100 start-and-cancel stress (T5):
     //   1. 1 MiB unknown-length chunked upload verified byte-for-byte.
     //   2. 4 MiB download with slow reader verified byte-for-byte.
-    //   3. Bad TLS handshake classified as AuthenticationException (non-retryable by Storage, S4).
+    //   3. Failed TLS handshake reported as a retryable HttpRequestException.
     //   4. 100 start-and-cancel cycles with thread/memory baseline check.
     async Task InternalTestNativeHttpLargeStreamingAndStress()
     {
@@ -3294,18 +3796,22 @@ namespace Firebase.Sample.FirebaseAI
           AssertEq("4 MiB download total bytes", total, downloadSize);
         }
 
-        // 3. Bad TLS handshake returns AuthenticationException inner exception (S4).
+        // 3. A failed TLS handshake is a connect-class failure: it throws HttpRequestException and
+        //    stays retryable. Only a certificate or host name verification failure is final.
         bool caughtTls = false;
+        bool tlsNonRetryable = false;
         try
         {
           using var resp = await client.GetAsync($"https://127.0.0.1:{tlsPort}/bad-tls");
         }
         catch (HttpRequestException ex)
         {
-          caughtTls = FirebaseHttpMessageHandler.IsTlsFailure(ex);
-          DebugLog($"BAD_TLS_CHECK|is_tls={caughtTls}|inner={ex.InnerException?.GetType().Name}|msg={ex.Message}");
+          caughtTls = true;
+          tlsNonRetryable = FirebaseHttpMessageHandler.IsNonRetryableFailure(ex);
+          DebugLog($"BAD_TLS_CHECK|non_retryable={tlsNonRetryable}|inner={ex.InnerException?.GetType().Name}|msg={ex.Message}");
         }
-        Assert("TLS handshake failure must be classified as IsTlsFailure", caughtTls);
+        Assert("TLS handshake failure must throw HttpRequestException", caughtTls);
+        Assert("TLS handshake failure must stay retryable", !tlsNonRetryable);
 
         // 4. 100 start-and-cancel cycles checking thread count & managed memory stability.
         int TryGetThreadCount()

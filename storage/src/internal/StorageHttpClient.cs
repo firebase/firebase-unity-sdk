@@ -223,8 +223,10 @@ namespace Firebase.Storage.Internal {
     /// its errors propagate unchanged and are never retried.
     /// </summary>
     internal static bool IsTransportException(Exception ex) {
-      // Never retry TLS / certificate verification failures (S4).
-      if (FirebaseHttpMessageHandler.IsTlsFailure(ex)) {
+      // Never retry a failure the native transport reports as final: the peer certificate or
+      // host name did not verify, or the request was rejected before any network I/O. Checked
+      // first so these win over the general AuthenticationException case below.
+      if (FirebaseHttpMessageHandler.IsNonRetryableFailure(ex)) {
         return false;
       }
       switch (ex) {
@@ -236,6 +238,9 @@ namespace Firebase.Storage.Internal {
         case WebException _:
         case ObjectDisposedException _:
         case OperationCanceledException _:
+        // A TLS failure in the middle of a transfer (corrupted record, renegotiation refused by a
+        // middlebox) kills the connection; the next attempt opens a new one.
+        case System.Security.Authentication.AuthenticationException _:
           return true;
         case AggregateException agg:
           if (agg.InnerExceptions.Count == 0) {
