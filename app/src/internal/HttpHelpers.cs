@@ -30,8 +30,8 @@ namespace Firebase.Internal
   {
     /// <summary>
     /// Creates the shared platform-native <see cref="HttpMessageHandler" /> backed by
-    /// <c>firebase-cpp-sdk</c>'s <c>firebase_http_transport</c> (<c>libcurl</c> on Desktop,
-    /// <c>NSURLSession</c> on iOS/tvOS, and JNI <c>HttpURLConnection</c> on Android), used by
+    /// <c>firebase-cpp-sdk</c>'s <c>firebase_http_transport</c> (<c>libcurl</c> on Desktop and
+    /// Android, <c>NSURLSession</c> on iOS/tvOS), used by
     /// Storage, Functions, and Firebase AI Logic.
     ///
     /// See <see cref="FirebaseHttpMessageHandler" /> for why pure-C# Firebase Unity products use
