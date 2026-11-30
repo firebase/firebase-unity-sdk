@@ -114,13 +114,16 @@ namespace Firebase.Internal {
           "x-goog-api-key"
         };
 
-    // Store an OperationSlot holding a WeakReference<NativeOperationState> plus a waiter-refcounted
+    // Store an OperationSlot holding a WeakReference to the operation plus a waiter-refcounted
     // StrongPin. While an async caller is actively awaiting EventPumpLoop (SendNativeAsync,
     // NativeRequestWriteStream.WriteAsync, or NativeResponseStream.ReadSlowPathAsync), StrongPin
     // roots NativeOperationState and its suspended async continuation chain even for unreferenced
     // `async void` callers. Once no awaiter is suspended, StrongPin drops back to null so callers
     // that omit `using` on HttpResponseMessage do not stay permanently rooted in static memory and
     // GC finalization reclaims the native C++ HttpOperation handle.
+    // WebSockets (FirebaseWebSocket) share the native handle space and event queue with HTTP
+    // operations and register a slot of the same kind: the pump delivers their events, keeps
+    // running while a socket is live, and domain unload aborts them.
     private static readonly ConcurrentDictionary<long, OperationSlot>
         ActiveOperations = new ConcurrentDictionary<long, OperationSlot>();
 
@@ -187,6 +190,12 @@ namespace Firebase.Internal {
           !string.Equals(scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) {
         throw new ArgumentException(
             "Only 'http' and 'https' URI schemes are supported.", nameof(request));
+      }
+      if (!string.IsNullOrEmpty(request.RequestUri.UserInfo)) {
+        // Same rule as for a redirect Location, enforced here so no backend sends credentials
+        // taken from a URL.
+        throw CreateInvalidRequestException(
+            "A request URI with user information ('user:password@') is not supported.");
       }
       if (Volatile.Read(ref _disposed) != 0) {
         throw new ObjectDisposedException(nameof(FirebaseHttpMessageHandler));
@@ -302,7 +311,7 @@ namespace Firebase.Internal {
     private static bool PruneAndCheckLiveOperations() {
       bool anyLive = false;
       foreach (KeyValuePair<long, OperationSlot> entry in ActiveOperations) {
-        if (entry.Value.TryGetTarget(out NativeOperationState op) && op.IsLive) {
+        if (entry.Value.TryGetTarget(out INativeEventTarget op) && op.IsLive) {
           anyLive = true;
         } else {
           ActiveOperations.TryRemove(entry.Key, out _);
@@ -314,7 +323,7 @@ namespace Firebase.Internal {
     private static void OnDomainUnload(object sender, EventArgs e) {
       _domainUnloading = true;
       foreach (KeyValuePair<long, OperationSlot> entry in ActiveOperations) {
-        if (entry.Value.TryGetTarget(out NativeOperationState op)) {
+        if (entry.Value.TryGetTarget(out INativeEventTarget op)) {
           op.AbortAndRelease();
         }
       }
@@ -366,7 +375,7 @@ namespace Firebase.Internal {
           long handle = packed >> 8;
           int kind = (int)(packed & 0xFF);
           if (ActiveOperations.TryGetValue(handle, out OperationSlot slot)) {
-            if (slot.TryGetTarget(out NativeOperationState op)) {
+            if (slot.TryGetTarget(out INativeEventTarget op)) {
               op.OnNativeEvent(kind);
             } else {
               ActiveOperations.TryRemove(handle, out _);
@@ -413,8 +422,10 @@ namespace Firebase.Internal {
         // Releases the abandoned hop's native operation together with its unread response body.
         hop.Response.Dispose();
         if (++redirects > MaxRedirects) {
-          throw new HttpRequestException(
-              $"The HTTP request was redirected more than {MaxRedirects} times.");
+          // Reported as an invalid request so that retry loops (Storage) treat it as final:
+          // sending the request again would follow the same redirects.
+          throw CreateInvalidRequestException(
+              $"Too many redirects: the HTTP request was redirected more than {MaxRedirects} times.");
         }
         request = next;
       }
@@ -474,7 +485,10 @@ namespace Firebase.Internal {
         Content = keepMethodAndBody ? content : null
       };
       foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers) {
-        if (originChanged && CredentialHeaders.Contains(header.Key)) {
+        if (originChanged &&
+            (CredentialHeaders.Contains(header.Key) ||
+             string.Equals(header.Key, "Host", StringComparison.OrdinalIgnoreCase))) {
+          // A Host header set by the caller names the origin that was left.
           continue;
         }
         if (!keepMethodAndBody &&
@@ -666,7 +680,16 @@ namespace Firebase.Internal {
       }
     }
 
-    private static Exception CreateTransportException(
+    /// <summary>
+    /// The exception for a request that is refused before any network I/O, as the native
+    /// transport reports one (see <see cref="IsNonRetryableFailure" />).
+    /// </summary>
+    internal static HttpRequestException CreateInvalidRequestException(string message) {
+      return new HttpRequestException(
+          message, CreateErrorClassException(ErrorClassInvalidRequest, message));
+    }
+
+    internal static Exception CreateTransportException(
         int errorClass,
         string errorMessage,
         CancellationToken cancellationToken) {
@@ -772,7 +795,7 @@ namespace Firebase.Internal {
       }
     }
 
-    private static string SanitizeHeaderToken(string value) {
+    internal static string SanitizeHeaderToken(string value) {
       if (string.IsNullOrEmpty(value)) {
         return string.Empty;
       }
@@ -784,7 +807,7 @@ namespace Firebase.Internal {
                   .Replace("\t", " ");
     }
 
-    private static string ResolveProxyUrl(Uri requestUri) {
+    internal static string ResolveProxyUrl(Uri requestUri) {
       try {
         IWebProxy proxy = WebRequest.DefaultWebProxy;
         if (proxy == null || proxy.IsBypassed(requestUri)) {
@@ -805,7 +828,7 @@ namespace Firebase.Internal {
     /// Calling <see cref="PrepareWait" /> before polling native state guarantees that a wakeup
     /// arriving while the P/Invoke is still returning completes the prepared task immediately.
     /// </summary>
-    private sealed class AsyncSignal {
+    internal sealed class AsyncSignal {
       private readonly object _lock = new object();
       private TaskCompletionSource<bool> _tcs;
 
@@ -832,16 +855,30 @@ namespace Firebase.Internal {
       }
     }
 
-    private sealed class OperationSlot {
-      public readonly WeakReference<NativeOperationState> Weak;
-      public NativeOperationState StrongPin;
+    /// <summary>
+    /// Owner of one native handle (an HTTP operation or a WebSocket) as the event pump sees it.
+    /// </summary>
+    internal interface INativeEventTarget {
+      /// <summary>True until the native handle is released.</summary>
+      bool IsLive { get; }
 
-      public OperationSlot(NativeOperationState op) {
-        Weak = new WeakReference<NativeOperationState>(op);
+      /// <summary>Called on the pump thread with the kind of a native event for the handle.</summary>
+      void OnNativeEvent(int kind);
+
+      /// <summary>Releases the native handle and completes every pending wait.</summary>
+      void AbortAndRelease();
+    }
+
+    internal sealed class OperationSlot {
+      public readonly WeakReference<INativeEventTarget> Weak;
+      public INativeEventTarget StrongPin;
+
+      public OperationSlot(INativeEventTarget op) {
+        Weak = new WeakReference<INativeEventTarget>(op);
       }
 
-      public bool TryGetTarget(out NativeOperationState op) {
-        NativeOperationState strong = Volatile.Read(ref StrongPin);
+      public bool TryGetTarget(out INativeEventTarget op) {
+        INativeEventTarget strong = Volatile.Read(ref StrongPin);
         if (strong != null) {
           op = strong;
           return true;
@@ -850,7 +887,22 @@ namespace Firebase.Internal {
       }
     }
 
-    private sealed class NativeOperationState {
+    /// <summary>
+    /// Routes native events for <paramref name="handle" /> to the target of
+    /// <paramref name="slot" /> until <see cref="UnregisterEventTarget" /> is called, and makes
+    /// sure the event pump runs.
+    /// </summary>
+    internal static void RegisterEventTarget(long handle, OperationSlot slot) {
+      // Register before starting or checking the pump, as SendNativeOnceAsync does.
+      ActiveOperations[handle] = slot;
+      EnsureEventPumpStarted();
+    }
+
+    internal static void UnregisterEventTarget(long handle) {
+      ActiveOperations.TryRemove(handle, out _);
+    }
+
+    private sealed class NativeOperationState : INativeEventTarget {
       private readonly object _handleLock = new object();
       private readonly OperationSlot _slot;
       private long _handle;

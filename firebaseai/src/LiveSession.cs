@@ -26,7 +26,7 @@ using Google.MiniJSON;
 
 namespace Firebase.AI
 {
-  using ClientWebSocketFactory = Func<SessionResumptionConfig, CancellationToken, Task<ClientWebSocket>>;
+  using ClientWebSocketFactory = Func<SessionResumptionConfig, CancellationToken, Task<WebSocket>>;
 
   /// <summary>
   /// Manages asynchronous communication with Gemini model over a WebSocket
@@ -38,7 +38,7 @@ namespace Firebase.AI
   /// </summary>
   public class LiveSession : IDisposable
   {
-    private ClientWebSocket _clientWebSocket;
+    private WebSocket _clientWebSocket;
     // Used for session resumption
     private readonly ClientWebSocketFactory _clientWebSocketFactory;
 
@@ -51,7 +51,7 @@ namespace Firebase.AI
     /// Intended for internal use only.
     /// Use `LiveGenerativeModel.ConnectAsync` instead to ensure proper initialization.
     /// </summary>
-    internal LiveSession(ClientWebSocket clientWebSocket,
+    internal LiveSession(WebSocket clientWebSocket,
         ClientWebSocketFactory webSocketFactory)
     {
       if (clientWebSocket.State != WebSocketState.Open)
@@ -327,7 +327,7 @@ namespace Firebase.AI
       while (!cancellationToken.IsCancellationRequested)
       {
         // Because of resumption, the clientWebSocket could potentially change, so work around that.
-        ClientWebSocket currentWebSocket;
+        WebSocket currentWebSocket;
 
         currentWebSocket = Volatile.Read(ref _clientWebSocket);
 
@@ -421,8 +421,8 @@ namespace Firebase.AI
         throw new InvalidOperationException("ResumeSession is not supported on this instance.");
       }
 
-      ClientWebSocket newSession = await _clientWebSocketFactory(sessionResumption, cancellationToken);
-      ClientWebSocket oldSession = Volatile.Read(ref _clientWebSocket);
+      WebSocket newSession = await _clientWebSocketFactory(sessionResumption, cancellationToken);
+      WebSocket oldSession = Volatile.Read(ref _clientWebSocket);
       Volatile.Write(ref _clientWebSocket, newSession);
 
       try

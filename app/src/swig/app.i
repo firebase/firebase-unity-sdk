@@ -1735,8 +1735,8 @@ static void TerminatePlayServicesInternal() {
 
 %include "app/src/include/firebase/variant.h"
 
-// Internal cross-platform native HTTP transport from firebase-cpp-sdk
-// (firebase_http_transport), consumed by FirebaseHttpMessageHandler.
+// Internal cross-platform native HTTP and WebSocket transport from firebase-cpp-sdk
+// (firebase_http_transport), consumed by FirebaseHttpMessageHandler and FirebaseWebSocket.
 %{
 #include "app/http/http_bridge.h"
 %}
@@ -1755,4 +1755,18 @@ static void TerminatePlayServicesInternal() {
 %csmethodmodifiers firebase::HttpCancelAllRequestsInternal "internal";
 %csmethodmodifiers firebase::HttpWaitNextEventInternal "internal";
 %csmethodmodifiers firebase::HttpWakeEventPumpInternal "internal";
+%csmethodmodifiers firebase::WebSocketCreateInternal "internal";
+%csmethodmodifiers firebase::WebSocketConnectInternal "internal";
+%csmethodmodifiers firebase::WebSocketPollOpenInternal "internal";
+%csmethodmodifiers firebase::WebSocketGetSubprotocolInternal "internal";
+%csmethodmodifiers firebase::WebSocketTrySendInternal "internal";
+%csmethodmodifiers firebase::WebSocketTryReceiveInternal "internal";
+%csmethodmodifiers firebase::WebSocketCloseInternal "internal";
+%csmethodmodifiers firebase::WebSocketGetStateInternal "internal";
+%csmethodmodifiers firebase::WebSocketGetCloseCodeInternal "internal";
+%csmethodmodifiers firebase::WebSocketGetCloseReasonInternal "internal";
+%csmethodmodifiers firebase::WebSocketGetErrorInternal "internal";
+%csmethodmodifiers firebase::WebSocketGetErrorClassInternal "internal";
+%csmethodmodifiers firebase::WebSocketCancelInternal "internal";
+%csmethodmodifiers firebase::WebSocketDestroyInternal "internal";
 %include "app/http/http_bridge.h"
