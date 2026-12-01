@@ -4208,7 +4208,9 @@ namespace Firebase.Sample.FirebaseAI
 #if UNITY_EDITOR_LINUX || (UNITY_STANDALONE_LINUX && !UNITY_EDITOR)
     private const string ProbeLibC = "libc.so.6";
 #elif (UNITY_IOS || UNITY_TVOS) && !UNITY_EDITOR
-    private const string ProbeLibC = "__Internal";
+    // Avoid "__Internal": IL2CPP emits an `extern "C" int32_t getrusage(int32_t, intptr_t)`
+    // forward declaration that conflicts with `<sys/resource.h>` in the iOS/tvOS SDK.
+    private const string ProbeLibC = "/usr/lib/libSystem.B.dylib";
 #else
     private const string ProbeLibC = "libc";
 #endif
