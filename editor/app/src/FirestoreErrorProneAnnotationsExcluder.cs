@@ -22,19 +22,25 @@ namespace Firebase.Editor {
   using UnityEditor.Android;
 
   /// <summary>
-  /// Excludes error_prone_annotations from the generated Android Gradle project
-  /// when Firestore is used with an older Android Gradle Plugin.
+  /// Excludes annotation-only libraries that crash older versions of R8 from
+  /// the generated Android Gradle project when Firestore is used with an older
+  /// Android Gradle Plugin.
   /// </summary>
   /// <remarks>
   /// Newer versions of firebase-firestore (27.x and later, via gRPC / Guava)
-  /// transitively depend on com.google.errorprone:error_prone_annotations 2.4x.
-  /// The R8 version bundled with Android Gradle Plugin 7.4 (the default for
-  /// Unity 2022.3) fails with a NullPointerException while processing that jar
-  /// when minification is enabled, which Firestore requires. The library only
-  /// contains compile-time (CLASS retention) annotations and is not needed at
-  /// runtime (firebase-firestore already excludes it from its own gRPC
-  /// dependencies), so it is excluded from every configuration of the generated
-  /// Gradle project.
+  /// transitively depend on com.google.errorprone:error_prone_annotations 2.4x
+  /// and com.google.j2objc:j2objc-annotations 3.x. Those jars are built with
+  /// JDK 21+, whose javac emits MethodParameters entries without a name for
+  /// enum methods. When R8 compiles in debug mode (e.g. Unity's "Minify Debug"
+  /// option) it keeps MethodParameters attributes, and R8 versions older than
+  /// 8.1 (bundled with Android Gradle Plugin 8.0 and older, including 7.4, the
+  /// default for Unity 2022.3) fail with a NullPointerException on them.
+  /// Release builds are not affected.
+  ///
+  /// Both libraries only contain annotations used by static analysis / J2ObjC
+  /// and are not needed at runtime (firebase-firestore already excludes
+  /// error_prone_annotations from its own gRPC dependencies), so they are
+  /// excluded from every configuration of the generated Gradle project.
   ///
   /// The exclusion is only added when:
   ///  - Firestore is present in the project.
@@ -51,9 +57,9 @@ namespace Firebase.Editor {
     // opt out of the modification.
     internal const string OptOutTag = "FirebaseExcludeErrorProneAnnotations";
 
-    // Android Gradle Plugin versions at or above this bundle a newer R8, and so
-    // are not affected.
-    internal const string FirstUnaffectedAgpVersion = "8.0.0";
+    // Android Gradle Plugin versions at or above this bundle R8 8.1 or newer,
+    // which handles nameless MethodParameters entries, and so are not affected.
+    internal const string FirstUnaffectedAgpVersion = "8.1.0";
 
     // Name of the Firestore Android library, as it appears in Gradle
     // dependencies and in the file names of copied AARs.
@@ -81,14 +87,16 @@ namespace Firebase.Editor {
     private static readonly string GroovyBlock = String.Join("\n",
       "",
       "// " + OptOutTag + ": Added by the Firebase Unity SDK.",
-      "// error_prone_annotations (pulled in by Firestore) only holds compile-time",
-      "// annotations, and its newer versions cause the R8 bundled with this",
-      "// Android Gradle Plugin version to crash during minification. To prevent",
-      "// this block from being added, include \"" + OptOutTag + "\" in a",
-      "// comment in your base Gradle template.",
+      "// error_prone_annotations and j2objc-annotations (pulled in by Firestore)",
+      "// only hold annotations that are not needed at runtime, and their newer",
+      "// versions cause the R8 bundled with this Android Gradle Plugin version to",
+      "// crash during debug minification. To prevent this block from being added,",
+      "// include \"" + OptOutTag + "\" in a comment in your base",
+      "// Gradle template.",
       "allprojects {",
       "    configurations.all {",
       "        exclude group: 'com.google.errorprone', module: 'error_prone_annotations'",
+      "        exclude group: 'com.google.j2objc', module: 'j2objc-annotations'",
       "    }",
       "}",
       "");
@@ -114,14 +122,14 @@ namespace Firebase.Editor {
         var rootDir = FindGradleRootDirectory(path);
         if (rootDir == null) {
           logger.LogWarn("Unable to locate the root of the generated Gradle project from '{0}'. " +
-                         "error_prone_annotations will not be excluded, which may cause R8 " +
+                         "annotation libraries will not be excluded, which may cause R8 " +
                          "to fail during minification.", path);
           return;
         }
 
         string buildFile = Path.Combine(rootDir, "build.gradle");
         if (!File.Exists(buildFile)) {
-          logger.LogWarn("No root build.gradle found in '{0}'. error_prone_annotations will " +
+          logger.LogWarn("No root build.gradle found in '{0}'. annotation libraries will " +
                          "not be excluded, which may cause R8 to fail during minification.",
                          rootDir);
           return;
@@ -144,11 +152,11 @@ namespace Firebase.Editor {
           return;
         }
 
-        logger.LogDebug("Excluding error_prone_annotations in '{0}' (Android Gradle Plugin {1}).",
+        logger.LogDebug("Excluding annotation libraries in '{0}' (Android Gradle Plugin {1}).",
                         buildFile, String.IsNullOrEmpty(agpVersion) ? "unknown" : agpVersion);
         File.AppendAllText(buildFile, GroovyBlock);
       } catch (Exception e) {
-        logger.LogWarn("Failed to exclude error_prone_annotations: {0}", e);
+        logger.LogWarn("Failed to exclude annotation libraries: {0}", e);
       }
     }
 

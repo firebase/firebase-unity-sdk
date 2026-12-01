@@ -112,9 +112,10 @@ Release Notes
 ### Upcoming Release
 -   Changes
     - Firestore (Android): When using Android Gradle Plugin versions older
-      than 8.0 (the default for Unity 2022.3), exclude
-      `com.google.errorprone:error_prone_annotations` from the generated Gradle
-      project, to prevent R8 from crashing during minification. Add
+      than 8.1 (including 7.4, the default for Unity 2022.3), exclude
+      `com.google.errorprone:error_prone_annotations` and
+      `com.google.j2objc:j2objc-annotations` from the generated Gradle project,
+      to prevent R8 from crashing when minifying debug builds. Add
       `FirebaseExcludeErrorProneAnnotations` in a comment in your base Gradle
       template to opt out.
 
