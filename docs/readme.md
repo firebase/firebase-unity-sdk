@@ -111,6 +111,11 @@ Release Notes
 -------------
 ### Upcoming Release
 -   Changes
+    - General: The Firebase config files (`google-services.json` and
+      `GoogleService-Info.plist`) are now processed directly by the Unity
+      Editor. Python is no longer required, and
+      `generate_xml_from_google_services_json.py` / `.exe` are no longer
+      included in the packages.
     - Firestore (Android): When using Android Gradle Plugin versions older
       than 8.1 (including 7.4, the default for Unity 2022.3), exclude
       `com.google.errorprone:error_prone_annotations` and
