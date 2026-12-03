@@ -92,9 +92,20 @@ namespace Firebase.AI
       }
     }
 
-    private LiveSessionResponse(ILiveSessionMessage liveSessionMessage)
+    /// <summary>
+    /// Token usage metadata reported by the server for this response, or `null` if omitted.
+    /// </summary>
+    public UsageMetadata? UsageMetadata { get; }
+
+    private LiveSessionResponse(ILiveSessionMessage liveSessionMessage, UsageMetadata? usageMetadata = null)
     {
       Message = liveSessionMessage;
+      UsageMetadata = usageMetadata;
+    }
+
+    private static UsageMetadata? ParseUsageMetadata(Dictionary<string, object> jsonDict)
+    {
+      return jsonDict.ParseNullableObject("usageMetadata", Firebase.AI.UsageMetadata.FromJson);
     }
 
     /// <summary>
@@ -114,39 +125,51 @@ namespace Firebase.AI
     /// </summary>
     internal static LiveSessionResponse? FromJson(Dictionary<string, object> jsonDict)
     {
-      if (jsonDict.ContainsKey("setupComplete"))
+      if (jsonDict == null || jsonDict.ContainsKey("setupComplete"))
       {
         // We don't want to pass this along to the user, so return null instead.
         return null;
       }
-      else if (jsonDict.TryParseValue("voiceActivity", out Dictionary<string, object> voiceActivity) &&
-               (!jsonDict.TryParseValue("serverContent", out Dictionary<string, object> existingServerContent, JsonParseOptions.None) ||
-                existingServerContent.Count == 0))
+
+      UsageMetadata? usageMetadata = ParseUsageMetadata(jsonDict);
+
+      if (jsonDict.TryParseValue("voiceActivity", out Dictionary<string, object> voiceActivity) &&
+          (!jsonDict.TryParseValue("serverContent", out Dictionary<string, object> existingServerContent, JsonParseOptions.None) ||
+           existingServerContent.Count == 0))
       {
         // Note: Some Gemini 3.x Live models (e.g. gemini-3.1-flash-live-preview) emit an empty
         // "serverContent": {} sibling alongside top-level "voiceActivity" in the same JSON frame.
-        return new LiveSessionResponse(LiveSessionVoiceActivity.FromJson(voiceActivity));
+        return new LiveSessionResponse(LiveSessionVoiceActivity.FromJson(voiceActivity), usageMetadata);
       }
       else if (jsonDict.TryParseValue("serverContent", out Dictionary<string, object> serverContent))
       {
-        // TODO: Other fields
-        return new LiveSessionResponse(LiveSessionContent.FromJson(serverContent));
+        return new LiveSessionResponse(LiveSessionContent.FromJson(serverContent), usageMetadata);
       }
       else if (jsonDict.TryParseValue("toolCall", out Dictionary<string, object> toolCall))
       {
-        return new LiveSessionResponse(LiveSessionToolCall.FromJson(toolCall));
+        return new LiveSessionResponse(LiveSessionToolCall.FromJson(toolCall), usageMetadata);
       }
       else if (jsonDict.TryParseValue("toolCallCancellation", out Dictionary<string, object> toolCallCancellation))
       {
-        return new LiveSessionResponse(LiveSessionToolCallCancellation.FromJson(toolCallCancellation));
+        return new LiveSessionResponse(LiveSessionToolCallCancellation.FromJson(toolCallCancellation), usageMetadata);
       }
       else if (jsonDict.TryParseValue("goAway", out Dictionary<string, object> goAway))
       {
-        return new LiveSessionResponse(LiveSessionGoingAway.FromJson(goAway));
+        return new LiveSessionResponse(LiveSessionGoingAway.FromJson(goAway), usageMetadata);
       }
       else if (jsonDict.TryParseValue("sessionResumptionUpdate", out Dictionary<string, object> sessionResumptionUpdate))
       {
-        return new LiveSessionResponse(LiveSessionResumptionUpdate.FromJson(sessionResumptionUpdate));
+        return new LiveSessionResponse(LiveSessionResumptionUpdate.FromJson(sessionResumptionUpdate), usageMetadata);
+      }
+      else if (usageMetadata.HasValue)
+      {
+#if FIREBASE_LOG_REST_CALLS
+        if (jsonDict.Count > 1)
+        {
+          UnityEngine.Debug.Log($"Unrecognized LiveSessionResponse payload alongside usageMetadata, keys: {string.Join(',', jsonDict.Keys)}");
+        }
+#endif
+        return new LiveSessionResponse(new LiveSessionUnknownMessage(), usageMetadata);
       }
       else
       {
@@ -175,8 +198,9 @@ namespace Firebase.AI
           jsonDict.TryParseValue("serverContent", out Dictionary<string, object> serverContent) &&
           serverContent.Count > 0)
       {
+        UsageMetadata? usageMetadata = ParseUsageMetadata(jsonDict);
         yield return new LiveSessionResponse(LiveSessionVoiceActivity.FromJson(voiceActivity));
-        yield return new LiveSessionResponse(LiveSessionContent.FromJson(serverContent));
+        yield return new LiveSessionResponse(LiveSessionContent.FromJson(serverContent), usageMetadata);
         yield break;
       }
 
@@ -186,6 +210,8 @@ namespace Firebase.AI
       }
     }
   }
+
+  internal readonly struct LiveSessionUnknownMessage : ILiveSessionMessage { }
 
   /// <summary>
   /// Represents a message received from a live session.

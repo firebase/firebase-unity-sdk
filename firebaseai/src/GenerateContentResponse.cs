@@ -644,7 +644,8 @@ namespace Firebase.AI
     /// </summary>
     public int PromptTokenCount { get; }
     /// <summary>
-    /// The total number of tokens across the generated response candidates.
+    /// The total number of tokens across the generated response candidates (or the generated
+    /// response in Live sessions).
     /// </summary>
     public int CandidatesTokenCount { get; }
     /// <summary>
@@ -686,7 +687,8 @@ namespace Firebase.AI
 
     private readonly IReadOnlyList<ModalityTokenCount> _candidatesTokensDetails;
     /// <summary>
-    /// The breakdown, by modality, of how many tokens are consumed by the candidates.
+    /// The breakdown, by modality, of how many tokens are consumed by the candidates (or by the
+    /// generated response in Live sessions).
     /// </summary>
     public IReadOnlyList<ModalityTokenCount> CandidatesTokensDetails
     {
@@ -745,15 +747,20 @@ namespace Firebase.AI
     /// </summary>
     internal static UsageMetadata FromJson(Dictionary<string, object> jsonDict)
     {
+      int candidatesTokenCount = jsonDict.ParseNullableValue<int>("candidatesTokenCount")
+          ?? jsonDict.ParseValue<int>("responseTokenCount");
+      List<ModalityTokenCount> candidatesTokensDetails =
+          jsonDict.ParseObjectList("candidatesTokensDetails", ModalityTokenCount.FromJson)
+          ?? jsonDict.ParseObjectList("responseTokensDetails", ModalityTokenCount.FromJson);
       return new UsageMetadata(
         jsonDict.ParseValue<int>("promptTokenCount"),
-        jsonDict.ParseValue<int>("candidatesTokenCount"),
+        candidatesTokenCount,
         jsonDict.ParseValue<int>("thoughtsTokenCount"),
         jsonDict.ParseValue<int>("toolUsePromptTokenCount"),
         jsonDict.ParseValue<int>("totalTokenCount"),
         jsonDict.ParseValue<int>("cachedContentTokenCount"),
         jsonDict.ParseObjectList("promptTokensDetails", ModalityTokenCount.FromJson),
-        jsonDict.ParseObjectList("candidatesTokensDetails", ModalityTokenCount.FromJson),
+        candidatesTokensDetails,
         jsonDict.ParseObjectList("toolUsePromptTokensDetails", ModalityTokenCount.FromJson),
         jsonDict.ParseObjectList("cacheTokensDetails", ModalityTokenCount.FromJson));
     }
