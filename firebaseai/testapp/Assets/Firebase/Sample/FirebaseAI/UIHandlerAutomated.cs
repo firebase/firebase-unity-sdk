@@ -222,6 +222,7 @@ namespace Firebase.Sample.FirebaseAI
         InternalTestUsageMetadataWithCaching,
         InternalTestRealtimeInputConfigSerialization,
         InternalTestLiveSessionVoiceActivityParsing,
+        InternalTestLiveSessionResponseUsageMetadata,
       };
 
       // Create the set of tests, combining the above lists.
@@ -2539,6 +2540,119 @@ namespace Firebase.Sample.FirebaseAI
 
       Assert($"Expected ActivityStart in LiveSessionVoiceActivity events (count={voiceActivities.Count})", sawStart);
       Assert($"Expected ActivityEnd in LiveSessionVoiceActivity events (count={voiceActivities.Count})", sawEnd);
+    }
+
+    Task InternalTestLiveSessionResponseUsageMetadata()
+    {
+      // 1. Agent Platform Live frame (candidatesTokenCount + candidatesTokensDetails)
+      string agentPlatformJson = @"
+      {
+        ""serverContent"": {
+          ""turnComplete"": true
+        },
+        ""usageMetadata"": {
+          ""promptTokenCount"": 6,
+          ""candidatesTokenCount"": 22,
+          ""totalTokenCount"": 28,
+          ""thoughtsTokenCount"": 4,
+          ""promptTokensDetails"": [
+            { ""modality"": ""TEXT"", ""tokenCount"": 6 }
+          ],
+          ""candidatesTokensDetails"": [
+            { ""modality"": ""AUDIO"", ""tokenCount"": 22 }
+          ]
+        }
+      }";
+      LiveSessionResponse? agentResp = LiveSessionResponse.FromJson(agentPlatformJson);
+      Assert("agentResp should not be null", agentResp.HasValue);
+      Assert("agentResp.Message should be LiveSessionContent", agentResp.Value.Message is LiveSessionContent);
+      Assert("agentResp.UsageMetadata should not be null", agentResp.Value.UsageMetadata.HasValue);
+      UsageMetadata agentUsage = agentResp.Value.UsageMetadata.Value;
+      AssertEq("agentUsage.PromptTokenCount", agentUsage.PromptTokenCount, 6);
+      AssertEq("agentUsage.CandidatesTokenCount", agentUsage.CandidatesTokenCount, 22);
+      AssertEq("agentUsage.TotalTokenCount", agentUsage.TotalTokenCount, 28);
+      AssertEq("agentUsage.ThoughtsTokenCount", agentUsage.ThoughtsTokenCount, 4);
+      AssertEq("agentUsage.PromptTokensDetails.Count", agentUsage.PromptTokensDetails.Count, 1);
+      AssertEq("agentUsage.PromptTokensDetails[0].Modality", agentUsage.PromptTokensDetails[0].Modality, ContentModality.Text);
+      AssertEq("agentUsage.PromptTokensDetails[0].TokenCount", agentUsage.PromptTokensDetails[0].TokenCount, 6);
+      AssertEq("agentUsage.CandidatesTokensDetails.Count", agentUsage.CandidatesTokensDetails.Count, 1);
+      AssertEq("agentUsage.CandidatesTokensDetails[0].Modality", agentUsage.CandidatesTokensDetails[0].Modality, ContentModality.Audio);
+      AssertEq("agentUsage.CandidatesTokensDetails[0].TokenCount", agentUsage.CandidatesTokensDetails[0].TokenCount, 22);
+
+      // 2. Gemini Developer API Live frame (responseTokenCount + responseTokensDetails)
+      string googleAiJson = @"
+      {
+        ""serverContent"": {
+          ""turnComplete"": true
+        },
+        ""usageMetadata"": {
+          ""promptTokenCount"": 1120,
+          ""responseTokenCount"": 31,
+          ""totalTokenCount"": 1151,
+          ""thoughtsTokenCount"": 29,
+          ""promptTokensDetails"": [
+            { ""modality"": ""TEXT"", ""tokenCount"": 1120 }
+          ],
+          ""responseTokensDetails"": [
+            { ""modality"": ""AUDIO"", ""tokenCount"": 31 }
+          ]
+        }
+      }";
+      LiveSessionResponse? googleResp = LiveSessionResponse.FromJson(googleAiJson);
+      Assert("googleResp should not be null", googleResp.HasValue);
+      Assert("googleResp.UsageMetadata should not be null", googleResp.Value.UsageMetadata.HasValue);
+      UsageMetadata googleUsage = googleResp.Value.UsageMetadata.Value;
+      AssertEq("googleUsage.PromptTokenCount", googleUsage.PromptTokenCount, 1120);
+      AssertEq("googleUsage.CandidatesTokenCount", googleUsage.CandidatesTokenCount, 31);
+      AssertEq("googleUsage.TotalTokenCount", googleUsage.TotalTokenCount, 1151);
+      AssertEq("googleUsage.ThoughtsTokenCount", googleUsage.ThoughtsTokenCount, 29);
+      AssertEq("googleUsage.CandidatesTokensDetails.Count", googleUsage.CandidatesTokensDetails.Count, 1);
+      AssertEq("googleUsage.CandidatesTokensDetails[0].Modality", googleUsage.CandidatesTokensDetails[0].Modality, ContentModality.Audio);
+      AssertEq("googleUsage.CandidatesTokensDetails[0].TokenCount", googleUsage.CandidatesTokensDetails[0].TokenCount, 31);
+
+      // 3. Standalone usageMetadata frame (continuous streaming models)
+      string standaloneJson = @"
+      {
+        ""usageMetadata"": {
+          ""promptTokenCount"": 120,
+          ""responseTokenCount"": 95,
+          ""totalTokenCount"": 215
+        }
+      }";
+      LiveSessionResponse? standaloneResp = LiveSessionResponse.FromJson(standaloneJson);
+      Assert("standaloneResp should not be null", standaloneResp.HasValue);
+      Assert("standaloneResp.Message should not be null", standaloneResp.Value.Message != null);
+      Assert("standaloneResp.UsageMetadata should not be null", standaloneResp.Value.UsageMetadata.HasValue);
+      AssertEq("standaloneResp.UsageMetadata.CandidatesTokenCount", standaloneResp.Value.UsageMetadata.Value.CandidatesTokenCount, 95);
+      AssertEq("standaloneResp.Text", standaloneResp.Value.Text, "");
+
+      // 4. Omitted and explicit null usageMetadata
+      LiveSessionResponse? omittedResp = LiveSessionResponse.FromJson(@"{""serverContent"": {""turnComplete"": false}}");
+      Assert("omittedResp should not be null", omittedResp.HasValue);
+      Assert("omittedResp.UsageMetadata should be null", !omittedResp.Value.UsageMetadata.HasValue);
+
+      LiveSessionResponse? nullUsageResp = LiveSessionResponse.FromJson(@"{""serverContent"": {""turnComplete"": true}, ""usageMetadata"": null}");
+      Assert("nullUsageResp should not be null", nullUsageResp.HasValue);
+      Assert("nullUsageResp.UsageMetadata should be null", !nullUsageResp.Value.UsageMetadata.HasValue);
+
+      // 5. Explicit null candidatesTokenCount falls back to responseTokenCount
+      LiveSessionResponse? nullFallbackResp = LiveSessionResponse.FromJson(
+          @"{""serverContent"": {""turnComplete"": true}, ""usageMetadata"": {""promptTokenCount"": 10, ""candidatesTokenCount"": null, ""responseTokenCount"": 31, ""totalTokenCount"": 41}}");
+      Assert("nullFallbackResp should not be null", nullFallbackResp.HasValue);
+      Assert("nullFallbackResp.UsageMetadata should not be null", nullFallbackResp.Value.UsageMetadata.HasValue);
+      AssertEq("nullFallbackResp.UsageMetadata.CandidatesTokenCount", nullFallbackResp.Value.UsageMetadata.Value.CandidatesTokenCount, 31);
+
+      // 6. Combined voiceActivity + serverContent + usageMetadata via FromJsonFrames (no double-counting)
+      var combinedFrames = new List<LiveSessionResponse>(LiveSessionResponse.FromJsonFrames(
+          @"{""voiceActivity"": {""voiceActivityType"": ""ACTIVITY_END""}, ""serverContent"": {""turnComplete"": true}, ""usageMetadata"": {""promptTokenCount"": 5, ""responseTokenCount"": 7, ""totalTokenCount"": 12}}"));
+      AssertEq("combinedFrames.Count", combinedFrames.Count, 2);
+      Assert("combinedFrames[0] should be LiveSessionVoiceActivity", combinedFrames[0].Message is LiveSessionVoiceActivity);
+      Assert("combinedFrames[0].UsageMetadata should be null", !combinedFrames[0].UsageMetadata.HasValue);
+      Assert("combinedFrames[1] should be LiveSessionContent", combinedFrames[1].Message is LiveSessionContent);
+      Assert("combinedFrames[1].UsageMetadata should not be null", combinedFrames[1].UsageMetadata.HasValue);
+      AssertEq("combinedFrames[1].UsageMetadata.CandidatesTokenCount", combinedFrames[1].UsageMetadata.Value.CandidatesTokenCount, 7);
+
+      return Task.CompletedTask;
     }
   }
 }
