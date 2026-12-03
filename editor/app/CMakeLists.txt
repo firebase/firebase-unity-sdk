@@ -17,6 +17,7 @@
 set(firebase_app_editor_src
     src/AnalyticsFixPropertyRemover.cs
     src/AndroidAPILevelChecker.cs
+    src/FirestoreErrorProneAnnotationsExcluder.cs
     src/ApiInfo.cs
     src/AssemblyInfo.cs
     src/DllLocationPatcher.cs
