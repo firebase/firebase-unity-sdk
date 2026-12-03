@@ -22,6 +22,7 @@ using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Firebase.Internal;
 
 namespace Firebase.Storage.Internal {
   /// <summary>
@@ -57,6 +58,8 @@ namespace Firebase.Storage.Internal {
     private byte[] _chunkBuffer;
     // The caller's array for PutBytesAsync, which the single-request path writes from directly.
     private byte[] _sourceBytes;
+    // Resolved local file path for PutFileAsync, enabling direct native file streaming.
+    private string _localFilePath;
     // Held by a single-request body while it reads the source: the HTTP stack may still be
     // unwinding the body of an abandoned request when the next request starts, and both would
     // otherwise move _stream and fill _chunkBuffer at the same time.
@@ -177,6 +180,7 @@ namespace Firebase.Storage.Internal {
                 IoUtil.FileStreamBufferSize,
                 useAsync: false);
           });
+      uploadTask._localFilePath = localPath;
       return uploadTask.RunAsync();
     }
 
@@ -751,7 +755,7 @@ namespace Firebase.Storage.Internal {
     /// <see cref="WatchdogByteArrayContent" /> it writes in slices and notifies the
     /// <see cref="StallWatchdog" /> after each; it also reports progress after every 256 KB.
     /// </summary>
-    private sealed class SourceContent : HttpContent {
+    private sealed class SourceContent : HttpContent, INativeFileUploadContent {
       private readonly ResumableUploadTask _owner;
       private readonly long _offset;
       private readonly long _count;
@@ -771,6 +775,15 @@ namespace Firebase.Storage.Internal {
         _watchdog = watchdog;
         _abort = abort;
         _token = abort.Token;
+      }
+
+      string INativeFileUploadContent.FilePath => _owner._localFilePath;
+      long INativeFileUploadContent.Offset => _offset;
+      long INativeFileUploadContent.Length => _count;
+
+      void INativeFileUploadContent.OnNativeBytesSent(long bytesSent) {
+        _watchdog.Touch();
+        _owner.ReportBytesWritten(_offset + bytesSent);
       }
 
       /// <summary>

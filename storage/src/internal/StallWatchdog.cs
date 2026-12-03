@@ -15,6 +15,7 @@
  */
 
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -38,6 +39,10 @@ namespace Firebase.Storage.Internal {
     private readonly CancellationToken _linkedToken;
     private readonly CancellationTokenSource _cts;
     private readonly TimeSpan _timeout;
+    private readonly long _touchThrottleTicks;
+    private readonly object _timerLock = new object();
+    private bool _armed;
+    private long _lastTouchTicks;
 
     internal StallWatchdog(
         CancellationToken linkedToken,
@@ -45,8 +50,14 @@ namespace Firebase.Storage.Internal {
         bool startArmed = true) {
       _linkedToken = linkedToken;
       _timeout = timeout ?? StallTimeout;
+      // Re-arming CancellationTokenSource.CancelAfter on every chunk thrashes Mono/IL2CPP's
+      // global timer queue. Throttle to at most once per second (or 25% of shorter test timeouts).
+      double throttleSeconds = Math.Min(1.0, Math.Max(0.0, _timeout.TotalSeconds * 0.25));
+      _touchThrottleTicks = (long)(throttleSeconds * Stopwatch.Frequency);
       _cts = CancellationTokenSource.CreateLinkedTokenSource(linkedToken);
       if (startArmed) {
+        _armed = true;
+        _lastTouchTicks = Stopwatch.GetTimestamp();
         _cts.CancelAfter(_timeout);
       }
     }
@@ -58,9 +69,17 @@ namespace Firebase.Storage.Internal {
 
     /// <summary>Resets the idle timer; call whenever bytes are sent or received.</summary>
     internal void Touch() {
-      try {
-        _cts.CancelAfter(_timeout);
-      } catch (ObjectDisposedException) {
+      lock (_timerLock) {
+        long now = Stopwatch.GetTimestamp();
+        if (_armed && _touchThrottleTicks > 0 && (now - _lastTouchTicks) < _touchThrottleTicks) {
+          return;
+        }
+        _armed = true;
+        _lastTouchTicks = now;
+        try {
+          _cts.CancelAfter(_timeout);
+        } catch (ObjectDisposedException) {
+        }
       }
     }
 
@@ -69,9 +88,15 @@ namespace Firebase.Storage.Internal {
     /// is never mistaken for a stalled socket.
     /// </summary>
     internal void Disarm() {
-      try {
-        _cts.CancelAfter(Timeout.InfiniteTimeSpan);
-      } catch (ObjectDisposedException) {
+      lock (_timerLock) {
+        if (!_armed) {
+          return;
+        }
+        _armed = false;
+        try {
+          _cts.CancelAfter(Timeout.InfiniteTimeSpan);
+        } catch (ObjectDisposedException) {
+        }
       }
     }
 

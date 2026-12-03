@@ -1742,6 +1742,8 @@ static void TerminatePlayServicesInternal() {
 %}
 
 %csmethodmodifiers firebase::HttpCreateRequestInternal "internal";
+%csmethodmodifiers firebase::HttpSetRequestBodyFileInternal "internal";
+%csmethodmodifiers firebase::HttpGetUploadBytesSentInternal "internal";
 %csmethodmodifiers firebase::HttpStartRequestInternal "internal";
 %csmethodmodifiers firebase::HttpTryWriteRequestBodyInternal "internal";
 %csmethodmodifiers firebase::HttpFinishRequestBodyInternal "internal";
