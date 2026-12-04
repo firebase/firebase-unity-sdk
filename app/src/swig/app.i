@@ -1750,6 +1750,7 @@ static void TerminatePlayServicesInternal() {
 %csmethodmodifiers firebase::HttpPollResponseHeadersInternal "internal";
 %csmethodmodifiers firebase::HttpGetResponseHeadersInternal "internal";
 %csmethodmodifiers firebase::HttpTryReadResponseBodyInternal "internal";
+%csmethodmodifiers firebase::HttpReadResponseBodyWaitInternal "internal";
 %csmethodmodifiers firebase::HttpGetErrorInternal "internal";
 %csmethodmodifiers firebase::HttpGetErrorClassInternal "internal";
 %csmethodmodifiers firebase::HttpCancelRequestInternal "internal";
