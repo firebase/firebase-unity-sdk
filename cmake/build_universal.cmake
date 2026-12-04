@@ -89,6 +89,9 @@ function(build_uni TARGET_LINK_LIB_NAMES PROJECT_LIST_HEADER_VARIABLE)
         # Set the max page size to 16KB, needed by Android 15
         "-Wl,-z,max-page-size=16384"
         "-Wl,-z,common-page-size=16384"
+        # Do not export the libcurl and BoringSSL linked in with the native
+        # HTTP transport; other libraries in the app may carry their own.
+        "-Wl,--exclude-libs,libcurl.a:libssl.a:libcrypto.a"
     )
     add_custom_command(TARGET firebase_app_uni POST_BUILD
       COMMAND "${CMAKE_STRIP}" -g -S -d --strip-debug

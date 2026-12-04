@@ -109,6 +109,9 @@ function(build_firebase_shared LIBRARY_NAME ARTIFACT_NAME OUTPUT_NAME)
         # Set the max page size to 16KB, needed by Android 15
         "-Wl,-z,max-page-size=16384"
         "-Wl,-z,common-page-size=16384"
+        # Do not export the libcurl and BoringSSL linked in with the native
+        # HTTP transport; other libraries in the app may carry their own.
+        "-Wl,--exclude-libs,libcurl.a:libssl.a:libcrypto.a"
     )
     add_custom_command(TARGET ${shared_target} POST_BUILD
       COMMAND "${CMAKE_STRIP}" -g -S -d --strip-debug

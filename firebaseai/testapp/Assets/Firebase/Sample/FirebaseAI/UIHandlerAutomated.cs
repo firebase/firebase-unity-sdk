@@ -28,6 +28,11 @@ namespace Firebase.Sample.FirebaseAI
   using System.Linq;
   using System.Net.Http;
   using System.Net;
+  using System.Net.Sockets;
+  using System.Net.WebSockets;
+  using System.Runtime.InteropServices;
+  using System.Text;
+  using System.Threading;
   using System.Threading.Tasks;
   using Google.MiniJSON;
   using UnityEngine;
@@ -45,6 +50,7 @@ namespace Firebase.Sample.FirebaseAI
     delegate Task TaskValidationDelegate(Task task);
 
     private Firebase.Sample.AutomatedTestRunner testRunner;
+    private int mainThreadId;
 
     private string appCheckDebugTokenForAutomated = "REPLACE_WITH_APP_CHECK_TOKEN";
 
@@ -141,6 +147,7 @@ namespace Firebase.Sample.FirebaseAI
 
     protected override void Start()
     {
+      mainThreadId = Thread.CurrentThread.ManagedThreadId;
       InitializeAppCheck();
       // Set of tests that use multiple backends.
       // When running on CI, these tests will be run on all devices
@@ -154,6 +161,7 @@ namespace Firebase.Sample.FirebaseAI
       // When running on CI, these tests are only run in the Editor
       Func<Backend, Task>[] editorMultiBackendTests = {
         TestBasicTextStream,
+        TestBasicTextStreamCancellation,
         TestFunctionCallingAny,
         TestFunctionCallingNone,
         TestEnumSchemaResponse,
@@ -165,6 +173,7 @@ namespace Firebase.Sample.FirebaseAI
         TestThinkingBudget,
         TestTemplateGenerateContent,
         TestTemplateGenerateContentStream,
+        TestTemplateGenerateContentStreamCancellation,
         TestJsonSchemaStructureOutput,
         TestChatAutoFunctionCalling
       };
@@ -220,6 +229,15 @@ namespace Firebase.Sample.FirebaseAI
         InternalTestUrlContextMixedValidity,
         InternalTestUsageMetadataWithCaching,
         InternalTestRealtimeInputConfigSerialization,
+        InternalTestNativeHttpFallbackClassification,
+        InternalTestNativeHttpLoopbackStreamingAndCancellation,
+        InternalTestNativeHttpRedirectsAndMethods,
+        InternalTestNativeHttpErrorMapping,
+        InternalTestNativeHttpForceManaged,
+        InternalTestNativeHttpLargeStreamingAndStress,
+        InternalTestNativeWebSocketEchoAndFraming,
+        InternalTestNativeWebSocketCloseAndErrors,
+        InternalTestNativeWebSocketConcurrentAndManaged,
       };
 
       // Create the set of tests, combining the above lists.
@@ -238,6 +256,22 @@ namespace Firebase.Sample.FirebaseAI
       {
         tests.Add(() => RetryTestWithExponentialBackoff(testMethod.Method.Name, testMethod));
         testNames.Add(testMethod.Method.Name);
+      }
+#if !FIREBASE_RUNNING_FROM_CI
+      // Not run on CI, like the other tests that depend on preview models.
+      tests.Add(() => RetryTestWithExponentialBackoff(
+          nameof(TestLiveSessionNativeAndManaged), TestLiveSessionNativeAndManaged));
+      testNames.Add(nameof(TestLiveSessionNativeAndManaged));
+#endif
+
+      // The HTTP probes are measurements, not tests: they run instead of the list above, and only
+      // when the FIREBASE_HTTP_PROBES environment variable is set.
+      if (HttpProbesEnabled)
+      {
+        tests.Clear();
+        testNames.Clear();
+        tests.Add(ProbeHttpTlsKeyExchange);
+        testNames.Add(nameof(ProbeHttpTlsKeyExchange));
       }
 
       testRunner = AutomatedTestRunner.CreateTestRunner(
@@ -2274,6 +2308,2240 @@ namespace Firebase.Sample.FirebaseAI
       Assert("Should throw on overflowing prefix TimeSpan", caughtOverflowTimeSpan);
 
       return Task.CompletedTask;
+    }
+
+    // Verifies mid-stream CancellationToken cancellation on GenerativeModel SSE streams.
+    async Task TestBasicTextStreamCancellation(Backend backend)
+    {
+      var model = CreateGenerativeModel(backend);
+      using var cts = new CancellationTokenSource();
+      int receivedChunks = 0;
+      bool canceled = false;
+      try
+      {
+        await foreach (var response in model.GenerateContentStreamAsync(
+            "Write a detailed 500-word essay about the history of space exploration.",
+            cts.Token))
+        {
+          receivedChunks++;
+          if (receivedChunks >= 1)
+          {
+            cts.Cancel();
+          }
+        }
+      }
+      catch (OperationCanceledException)
+      {
+        canceled = true;
+      }
+
+      Assert("Expected at least one chunk before canceling", receivedChunks >= 1);
+      Assert("Expected OperationCanceledException on mid-stream cancellation", canceled);
+    }
+
+    // Verifies mid-stream CancellationToken cancellation on TemplateGenerativeModel SSE streams.
+    async Task TestTemplateGenerateContentStreamCancellation(Backend backend)
+    {
+      var model = GetFirebaseAI(backend, "global").GetTemplateGenerativeModel();
+      var inputs = new Dictionary<string, object>()
+      {
+        ["customerName"] = "Jane"
+      };
+      using var cts = new CancellationTokenSource();
+      int receivedChunks = 0;
+      bool canceled = false;
+      try
+      {
+        await foreach (var response in model.GenerateContentStreamAsync(
+            "input-system-instructions", inputs, cancellationToken: cts.Token))
+        {
+          receivedChunks++;
+          if (receivedChunks >= 1)
+          {
+            cts.Cancel();
+          }
+        }
+      }
+      catch (OperationCanceledException)
+      {
+        canceled = true;
+      }
+
+      Assert("Expected at least one template chunk before canceling", receivedChunks >= 1);
+      Assert("Expected OperationCanceledException on template mid-stream cancellation", canceled);
+    }
+
+    // Verifies managed fallback detection unwraps SWIG's 2-level nested TypeInitializationException
+    // (AppUtilPINVOKE -> SWIGExceptionHelper -> DllNotFoundException) as well as BadImageFormatException,
+    // confirms the native transport is active on this platform, and validates which failures are
+    // classified as non-retryable.
+    Task InternalTestNativeHttpFallbackClassification()
+    {
+      bool nativeActive = FirebaseHttpMessageHandler.IsNativeTransportActive;
+      DebugLog($"NATIVE_HTTP_ACTIVE={nativeActive}");
+      Assert("Expected native HTTP transport to be active (not managed fallback)", nativeActive);
+
+      Assert("Direct DllNotFoundException",
+          FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(new DllNotFoundException("missing")));
+      Assert("Direct EntryPointNotFoundException",
+          FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(new EntryPointNotFoundException("missing")));
+      Assert("Direct BadImageFormatException",
+          FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(new BadImageFormatException("wrong arch")));
+
+      var oneLevel = new TypeInitializationException("AppUtilPINVOKE", new DllNotFoundException("missing"));
+      Assert("1-level TypeInitializationException",
+          FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(oneLevel));
+
+      var swigNested = new TypeInitializationException(
+          "Firebase.AppUtilPINVOKE",
+          new TypeInitializationException(
+              "Firebase.AppUtilPINVOKE+SWIGExceptionHelper",
+              new DllNotFoundException("FirebaseCppApp")));
+      Assert("2-level SWIG TypeInitializationException",
+          FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(swigNested));
+
+      var nestedBadImage = new TypeInitializationException(
+          "Firebase.AppUtilPINVOKE",
+          new TypeInitializationException(
+              "Firebase.AppUtilPINVOKE+SWIGExceptionHelper",
+              new BadImageFormatException("arch mismatch")));
+      Assert("2-level BadImageFormatException",
+          FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(nestedBadImage));
+
+      Assert("Unrelated InvalidOperationException must not trigger fallback",
+          !FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(new InvalidOperationException("bug")));
+      var unrelatedNested = new TypeInitializationException(
+          "SomeType", new InvalidOperationException("unrelated"));
+      Assert("TypeInitializationException wrapping unrelated error must not trigger fallback",
+          !FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(unrelatedNested));
+
+      // Only the two failure types the native transport reports as final are non-retryable. A
+      // plain AuthenticationException (managed path, or TLS failing mid-transfer) stays retryable.
+      var certEx = new FirebaseHttpCertificateException("bad cert");
+      var invalidEx = new FirebaseHttpInvalidRequestException("bad header");
+      var plainAuthEx = new System.Security.Authentication.AuthenticationException("handshake");
+      Assert("Direct certificate failure is non-retryable",
+          FirebaseHttpMessageHandler.IsNonRetryableFailure(certEx));
+      Assert("HttpRequestException wrapping a certificate failure is non-retryable",
+          FirebaseHttpMessageHandler.IsNonRetryableFailure(new HttpRequestException("tls", certEx)));
+      Assert("IOException wrapping an invalid request is non-retryable",
+          FirebaseHttpMessageHandler.IsNonRetryableFailure(new IOException("read", invalidEx)));
+      Assert("AggregateException containing a certificate failure is non-retryable",
+          FirebaseHttpMessageHandler.IsNonRetryableFailure(new AggregateException(
+              new IOException("reset"), new HttpRequestException("tls", certEx))));
+      Assert("Plain AuthenticationException must stay retryable",
+          !FirebaseHttpMessageHandler.IsNonRetryableFailure(
+              new HttpRequestException("tls", plainAuthEx)));
+      Assert("Plain IOException must stay retryable",
+          !FirebaseHttpMessageHandler.IsNonRetryableFailure(new IOException("reset")));
+      Assert("No exception is not a non-retryable failure",
+          !FirebaseHttpMessageHandler.IsNonRetryableFailure(null));
+
+      return Task.CompletedTask;
+    }
+
+    // Non-seekable stream wrapper so HttpClient sends unknown-length chunked transfer encoding.
+    private sealed class NonSeekableReadStream : Stream
+    {
+      private readonly byte[] _data;
+      private int _pos;
+
+      public NonSeekableReadStream(byte[] data) { _data = data; }
+      public override bool CanRead => true;
+      public override bool CanSeek => false;
+      public override bool CanWrite => false;
+      public override long Length => throw new NotSupportedException();
+      public override long Position
+      {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+      }
+      public override void Flush() { }
+      public override int Read(byte[] buffer, int offset, int count)
+      {
+        int avail = _data.Length - _pos;
+        if (avail <= 0) return 0;
+        int n = Math.Min(count, avail);
+        Buffer.BlockCopy(_data, _pos, buffer, offset, n);
+        _pos += n;
+        return n;
+      }
+      public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+      public override void SetLength(long value) => throw new NotSupportedException();
+      public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class ParsedLoopbackRequest
+    {
+      public string Method;
+      public string Target;
+      public Dictionary<string, string> Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+      public byte[] Body = Array.Empty<byte>();
+    }
+
+    private static async Task<ParsedLoopbackRequest> ReadFullHttpRequestAsync(
+        NetworkStream ns,
+        bool readBody,
+        CancellationToken ct)
+    {
+      var raw = new List<byte>(4096);
+      byte[] tmp = new byte[8192];
+      int headerEnd = -1;
+      while (headerEnd < 0)
+      {
+        int n = await ns.ReadAsync(tmp, 0, tmp.Length, ct).ConfigureAwait(false);
+        if (n <= 0) return null;
+        for (int i = 0; i < n; i++) raw.Add(tmp[i]);
+        for (int i = Math.Max(0, raw.Count - n - 3); i <= raw.Count - 4; i++)
+        {
+          if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n')
+          {
+            headerEnd = i;
+            break;
+          }
+        }
+      }
+
+      string headerText = Encoding.ASCII.GetString(raw.ToArray(), 0, headerEnd);
+      var req = new ParsedLoopbackRequest();
+      string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+      if (lines.Length == 0) return null;
+      string[] parts = lines[0].Split(' ');
+      if (parts.Length < 2) return null;
+      req.Method = parts[0];
+      req.Target = parts[1];
+      for (int i = 1; i < lines.Length; i++)
+      {
+        int colon = lines[i].IndexOf(':');
+        if (colon > 0)
+        {
+          req.Headers[lines[i].Substring(0, colon).Trim()] = lines[i].Substring(colon + 1).Trim();
+        }
+      }
+
+      if (!readBody) return req;
+
+      int remStart = headerEnd + 4;
+      var bodyBuf = new MemoryStream();
+      if (req.Headers.TryGetValue("Transfer-Encoding", out string te) &&
+          te.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
+      {
+        var pending = new List<byte>();
+        for (int i = remStart; i < raw.Count; i++) pending.Add(raw[i]);
+        int cursor = 0;
+        async Task<bool> EnsureBytesAsync(int need)
+        {
+          while (pending.Count - cursor < need)
+          {
+            int n = await ns.ReadAsync(tmp, 0, tmp.Length, ct).ConfigureAwait(false);
+            if (n <= 0) return false;
+            for (int i = 0; i < n; i++) pending.Add(tmp[i]);
+          }
+          return true;
+        }
+        while (true)
+        {
+          int crlf = -1;
+          while (crlf < 0)
+          {
+            for (int i = cursor; i + 1 < pending.Count; i++)
+            {
+              if (pending[i] == '\r' && pending[i + 1] == '\n') { crlf = i; break; }
+            }
+            if (crlf < 0)
+            {
+              if (!await EnsureBytesAsync(pending.Count - cursor + 1).ConfigureAwait(false)) return req;
+            }
+          }
+          string hex = Encoding.ASCII.GetString(pending.GetRange(cursor, crlf - cursor).ToArray()).Trim();
+          int semi = hex.IndexOf(';');
+          if (semi >= 0) hex = hex.Substring(0, semi);
+          int chunkLen = Convert.ToInt32(hex, 16);
+          cursor = crlf + 2;
+          if (chunkLen == 0) break;
+          if (!await EnsureBytesAsync(chunkLen + 2).ConfigureAwait(false)) return req;
+          bodyBuf.Write(pending.GetRange(cursor, chunkLen).ToArray(), 0, chunkLen);
+          cursor += chunkLen + 2;
+          if (cursor > 65536)
+          {
+            pending.RemoveRange(0, cursor);
+            cursor = 0;
+          }
+        }
+      }
+      else if (req.Headers.TryGetValue("Content-Length", out string clStr) &&
+               int.TryParse(clStr, out int contentLen) && contentLen > 0)
+      {
+        int have = raw.Count - remStart;
+        if (have > 0)
+        {
+          int take = Math.Min(have, contentLen);
+          bodyBuf.Write(raw.ToArray(), remStart, take);
+        }
+        while (bodyBuf.Length < contentLen)
+        {
+          int want = Math.Min(tmp.Length, contentLen - (int)bodyBuf.Length);
+          int n = await ns.ReadAsync(tmp, 0, want, ct).ConfigureAwait(false);
+          if (n <= 0) break;
+          bodyBuf.Write(tmp, 0, n);
+        }
+      }
+      req.Body = bodyBuf.ToArray();
+      return req;
+    }
+
+    private static async Task LingeringCloseAsync(TcpClient client, NetworkStream ns, CancellationToken ct)
+    {
+      try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+      byte[] drain = new byte[4096];
+      using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+      drainCts.CancelAfter(1000);
+      try
+      {
+        while (await ns.ReadAsync(drain, 0, drain.Length, drainCts.Token).ConfigureAwait(false) > 0) { }
+      }
+      catch { }
+    }
+
+    // On IL2CPP, TcpListener.Stop() closes the listening fd without waking selector_thread's
+    // poll() on an in-flight AcceptTcpClientAsync(), causing `await serverLoop` to hang.
+    // Connecting a dummy loopback client after cancelling stopCts wakes AcceptTcpClientAsync
+    // cleanly before Stop().
+    private static async Task StopLoopbackListenerAsync(
+        TcpListener listener, int port, CancellationTokenSource stopCts, Task serverLoop)
+    {
+      stopCts.Cancel();
+      try
+      {
+        using var wake = new TcpClient();
+        var connectTask = wake.ConnectAsync(IPAddress.Loopback, port);
+        await Task.WhenAny(connectTask, Task.Delay(500)).ConfigureAwait(false);
+      }
+      catch { }
+      try { listener.Stop(); } catch { }
+      try { await Task.WhenAny(serverLoop, Task.Delay(1000)).ConfigureAwait(false); } catch { }
+    }
+
+    // Deterministic offline loopback tests for FirebaseHttpMessageHandler + HttpHelpers covering:
+    //   1. Multi-value headers, JSON POST 200, 400 error body, and 204 No Content.
+    //   2. Barrier-synchronized SSE incremental delivery (server waits for ack before next chunk).
+    //   3. Idle SSE mid-stream cancellation from Unity main thread + server socket-close assertion.
+    //   4. Stalled non-2xx error body cancellation in HttpHelpers.ValidateHttpResponse.
+    //   5. Unary ResponseContentRead post-header stall timeout enforcement.
+    //   6. An early 413 response during a 2 MiB upload returned as a 413, 50 times in a row.
+    async Task InternalTestNativeHttpLoopbackStreamingAndCancellation()
+    {
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      listener.Start();
+      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+      using var serverStopCts = new CancellationTokenSource();
+
+      var sseAck1 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      var sseAck2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      var cancelSocketClosed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+      Task serverLoop = Task.Run(async () =>
+      {
+        while (!serverStopCts.IsCancellationRequested)
+        {
+          TcpClient client;
+          try
+          {
+            client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+          }
+          catch
+          {
+            break;
+          }
+          if (serverStopCts.IsCancellationRequested)
+          {
+            try { client.Close(); } catch { }
+            break;
+          }
+          _ = Task.Run(async () =>
+          {
+            using (client)
+            using (NetworkStream ns = client.GetStream())
+            {
+              try
+              {
+                var req = await ReadFullHttpRequestAsync(ns, readBody: false, serverStopCts.Token).ConfigureAwait(false);
+                if (req == null) return;
+
+                if (req.Method == "GET" && req.Target == "/headers")
+                {
+                  byte[] resp = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 200 OK\r\n" +
+                      "Content-Type: text/plain\r\n" +
+                      "X-Multi: one\r\n" +
+                      "X-Multi: two\r\n" +
+                      "Content-Length: 2\r\n" +
+                      "Connection: close\r\n\r\nok");
+                  await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                }
+                else if (req.Method == "POST" && req.Target == "/json-200")
+                {
+                  string body = "{\"ok\":true}";
+                  byte[] resp = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                      body.Length + "\r\nConnection: close\r\n\r\n" + body);
+                  await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                }
+                else if (req.Method == "POST" && req.Target == "/err-400")
+                {
+                  string body = "{\"error\":{\"status\":\"INVALID_ARGUMENT\"}}";
+                  byte[] resp = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " +
+                      body.Length + "\r\nConnection: close\r\n\r\n" + body);
+                  await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                }
+                else if (req.Method == "DELETE" && req.Target == "/del-204")
+                {
+                  byte[] resp = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                  await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                }
+                else if (req.Method == "GET" && req.Target == "/sse-incremental")
+                {
+                  byte[] hdr = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" +
+                      "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                  await ns.WriteAsync(hdr, 0, hdr.Length).ConfigureAwait(false);
+                  async Task SendSseChunkAsync(string payload)
+                  {
+                    int len = Encoding.UTF8.GetByteCount(payload);
+                    byte[] c = Encoding.UTF8.GetBytes($"{len:x}\r\n{payload}\r\n");
+                    await ns.WriteAsync(c, 0, c.Length).ConfigureAwait(false);
+                    await ns.FlushAsync().ConfigureAwait(false);
+                  }
+                  await SendSseChunkAsync("data: {\"seq\":1}\n\n").ConfigureAwait(false);
+                  await Task.WhenAny(sseAck1.Task, Task.Delay(5000, serverStopCts.Token)).ConfigureAwait(false);
+                  await SendSseChunkAsync("data: {\"seq\":2}\n\n").ConfigureAwait(false);
+                  await Task.WhenAny(sseAck2.Task, Task.Delay(5000, serverStopCts.Token)).ConfigureAwait(false);
+                  await SendSseChunkAsync("data: {\"seq\":3}\n\n").ConfigureAwait(false);
+                  byte[] end = Encoding.UTF8.GetBytes("0\r\n\r\n");
+                  await ns.WriteAsync(end, 0, end.Length).ConfigureAwait(false);
+                }
+                else if (req.Method == "GET" && req.Target == "/sse-hang")
+                {
+                  string ssePayload = "data: {\"seq\":1}\n\n";
+                  int chunkByteLen = Encoding.UTF8.GetByteCount(ssePayload);
+                  byte[] resp = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 200 OK\r\n" +
+                      "Content-Type: text/event-stream\r\n" +
+                      "Transfer-Encoding: chunked\r\n" +
+                      "Connection: close\r\n\r\n" +
+                      $"{chunkByteLen:x}\r\n{ssePayload}\r\n");
+                  await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                  await ns.FlushAsync().ConfigureAwait(false);
+                  // Wait for client cancel to close the TCP socket.
+                  byte[] probe = new byte[64];
+                  using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(serverStopCts.Token);
+                  probeCts.CancelAfter(5000);
+                  try
+                  {
+                    int n = await ns.ReadAsync(probe, 0, probe.Length, probeCts.Token).ConfigureAwait(false);
+                    if (n <= 0) cancelSocketClosed.TrySetResult(true);
+                  }
+                  catch
+                  {
+                    cancelSocketClosed.TrySetResult(true);
+                  }
+                }
+                else if (req.Method == "GET" && req.Target == "/err-stall")
+                {
+                  byte[] resp = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 503 Service Unavailable\r\n" +
+                      "Content-Type: application/json\r\n" +
+                      "Content-Length: 1024\r\n" +
+                      "Connection: close\r\n\r\n{\"partial\":");
+                  await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                  await ns.FlushAsync().ConfigureAwait(false);
+                  try { await Task.Delay(15000, serverStopCts.Token).ConfigureAwait(false); } catch { }
+                }
+                else if (req.Method == "GET" && req.Target == "/unary-stall")
+                {
+                  byte[] resp = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 200 OK\r\n" +
+                      "Content-Type: application/json\r\n" +
+                      "Content-Length: 4096\r\n" +
+                      "Connection: close\r\n\r\n{\"slow\":");
+                  await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                  await ns.FlushAsync().ConfigureAwait(false);
+                  try { await Task.Delay(15000, serverStopCts.Token).ConfigureAwait(false); } catch { }
+                }
+                else if (req.Method == "PUT" && req.Target == "/early-413")
+                {
+                  byte[] resp = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 413 Payload Too Large\r\n" +
+                      "Content-Length: 0\r\n" +
+                      "Connection: close\r\n\r\n");
+                  await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                  await ns.FlushAsync().ConfigureAwait(false);
+                  await LingeringCloseAsync(client, ns, serverStopCts.Token).ConfigureAwait(false);
+                }
+              }
+              catch
+              {
+              }
+            }
+          });
+        }
+      });
+
+      try
+      {
+        string baseUrl = $"http://127.0.0.1:{port}";
+        using var client = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(10));
+
+        // 1. Multi-value response headers round-trip.
+        using (var resp = await client.GetAsync(baseUrl + "/headers"))
+        {
+          AssertEq("Loopback /headers status", (int)resp.StatusCode, 200);
+          AssertEq("Loopback /headers body", await resp.Content.ReadAsStringAsync(), "ok");
+          Assert("Loopback X-Multi header present", resp.Headers.TryGetValues("X-Multi", out var vals));
+          AssertEq("Loopback X-Multi values", string.Join(", ", vals), "one, two");
+#if !UNITY_IOS && !UNITY_TVOS
+          AssertEq("Loopback X-Multi entry count", vals.Count(), 2);
+#endif
+        }
+
+        // 1b. JSON POST 200, 400 error body, and 204 No Content.
+        using (var resp = await client.PostAsync(
+            baseUrl + "/json-200", new StringContent("{\"hi\":1}", Encoding.UTF8, "application/json")))
+        {
+          AssertEq("JSON POST 200 status", (int)resp.StatusCode, 200);
+          AssertEq("JSON POST 200 body", await resp.Content.ReadAsStringAsync(), "{\"ok\":true}");
+        }
+        using (var resp = await client.PostAsync(
+            baseUrl + "/err-400", new StringContent("{}", Encoding.UTF8, "application/json")))
+        {
+          AssertEq("JSON POST 400 status", (int)resp.StatusCode, 400);
+          AssertEq("JSON POST 400 body", await resp.Content.ReadAsStringAsync(),
+              "{\"error\":{\"status\":\"INVALID_ARGUMENT\"}}");
+        }
+        using (var resp = await client.DeleteAsync(baseUrl + "/del-204"))
+        {
+          AssertEq("DELETE 204 status", (int)resp.StatusCode, 204);
+          AssertEq("DELETE 204 body", await resp.Content.ReadAsStringAsync(), "");
+        }
+
+        // 2. Barrier-synchronized SSE incremental delivery (proves zero whole-body buffering).
+        using (var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/sse-incremental"))
+        using (var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead))
+        using (var stream = await resp.Content.ReadAsStreamAsync())
+        using (var reader = new StreamReader(stream))
+        {
+          var sseSw = System.Diagnostics.Stopwatch.StartNew();
+          string l1 = await reader.ReadLineAsync();
+          long firstChunkMs = sseSw.ElapsedMilliseconds;
+          AssertEq("SSE incremental chunk 1", l1, "data: {\"seq\":1}");
+          await reader.ReadLineAsync();
+          sseAck1.TrySetResult(true);
+
+          string l2 = await reader.ReadLineAsync();
+          AssertEq("SSE incremental chunk 2", l2, "data: {\"seq\":2}");
+          await reader.ReadLineAsync();
+          sseAck2.TrySetResult(true);
+
+          string l3 = await reader.ReadLineAsync();
+          long lastChunkMs = sseSw.ElapsedMilliseconds;
+          AssertEq("SSE incremental chunk 3", l3, "data: {\"seq\":3}");
+          DebugLog($"SSE_INCREMENTAL|chunks=3|first_to_last_ms={lastChunkMs - firstChunkMs}");
+        }
+
+        // 3. Idle SSE cancellation from the Unity main thread + server socket-close assertion.
+        using (var sseCts = new CancellationTokenSource())
+        {
+          using var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/sse-hang");
+          using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, sseCts.Token);
+          using var reg = sseCts.Token.Register(() => resp.Dispose());
+          await Firebase.Internal.HttpHelpers.ValidateHttpResponse(resp, sseCts.Token);
+          using var stream = await resp.Content.ReadAsStreamAsync();
+          using var reader = new StreamReader(stream);
+
+          string firstLine = await Firebase.Internal.HttpHelpers.ReadLineWithCancellationAsync(reader, sseCts.Token);
+          AssertEq("SSE first chunk", firstLine, "data: {\"seq\":1}");
+          string blankLine = await Firebase.Internal.HttpHelpers.ReadLineWithCancellationAsync(reader, sseCts.Token);
+          AssertEq("SSE blank separator", blankLine, "");
+
+          // Start blocked read, then cancel directly from Unity's main thread.
+          Task<string> blockedRead = Firebase.Internal.HttpHelpers.ReadLineWithCancellationAsync(reader, sseCts.Token);
+          await Task.Delay(50);
+          bool onMainThread = Thread.CurrentThread.ManagedThreadId == mainThreadId;
+          var sw = System.Diagnostics.Stopwatch.StartNew();
+          sseCts.Cancel();
+          bool canceled = false;
+          try
+          {
+            await blockedRead;
+          }
+          catch (OperationCanceledException)
+          {
+            canceled = true;
+          }
+          sw.Stop();
+          Assert("SSE mid-stream cancel must throw OperationCanceledException", canceled);
+          Assert($"SSE mid-stream cancel took too long: {sw.ElapsedMilliseconds}ms", sw.ElapsedMilliseconds < 3000);
+          Task closedDone = await Task.WhenAny(cancelSocketClosed.Task, Task.Delay(3000));
+          Assert("Server must observe socket close after SSE cancel", closedDone == cancelSocketClosed.Task);
+          DebugLog($"MAIN_THREAD_CANCEL|on_main_thread={onMainThread}|latency_ms={sw.ElapsedMilliseconds}|socket_closed=true");
+        }
+
+        // 4. Stalled non-2xx error body under ResponseHeadersRead cancels promptly in ValidateHttpResponse.
+        using (var errCts = new CancellationTokenSource())
+        {
+          using var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/err-stall");
+          using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, errCts.Token);
+          errCts.CancelAfter(150);
+          var sw = System.Diagnostics.Stopwatch.StartNew();
+          bool canceled = false;
+          try
+          {
+            await Firebase.Internal.HttpHelpers.ValidateHttpResponse(resp, errCts.Token);
+          }
+          catch (OperationCanceledException)
+          {
+            canceled = true;
+          }
+          sw.Stop();
+          Assert("Stalled error body must cancel with OperationCanceledException", canceled);
+          Assert($"Stalled error body cancel took too long: {sw.ElapsedMilliseconds}ms", sw.ElapsedMilliseconds < 3000);
+        }
+
+        // 5. Unary ResponseContentRead enforces HttpClient.Timeout on post-header stalls.
+        using (var shortClient = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromMilliseconds(350)))
+        {
+          var sw = System.Diagnostics.Stopwatch.StartNew();
+          bool timedOut = false;
+          try
+          {
+            using var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/unary-stall");
+            using var resp = await shortClient.SendAsync(req);
+          }
+          catch (OperationCanceledException)
+          {
+            timedOut = true;
+          }
+          sw.Stop();
+          Assert("Unary post-header stall must time out", timedOut);
+          Assert($"Unary post-header timeout took too long: {sw.ElapsedMilliseconds}ms", sw.ElapsedMilliseconds < 3000);
+        }
+
+        // 6. An early 413 during a 2 MiB upload is returned as a 413 response every time: the
+        //    transport closing the write side must never surface as an upload exception.
+        {
+          const int early413Iterations = 50;
+          byte[] bigPayload = new byte[2 * 1024 * 1024];
+          long maxMs = 0;
+          long maxBytesPulled = 0;
+          for (int i = 0; i < early413Iterations; i++)
+          {
+            var body = new MemoryStream(bigPayload);
+            using var req = new HttpRequestMessage(HttpMethod.Put, baseUrl + "/early-413");
+            req.Content = new StreamContent(body);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+            sw.Stop();
+            AssertEq($"Early 413 status (iteration {i})", (int)resp.StatusCode, 413);
+            Assert($"Early 413 upload took too long (iteration {i}): {sw.ElapsedMilliseconds}ms",
+                sw.ElapsedMilliseconds < 3000);
+            maxMs = Math.Max(maxMs, sw.ElapsedMilliseconds);
+            // Logged only: how much the transport pulled depends on socket buffering.
+            if (body.CanRead) maxBytesPulled = Math.Max(maxBytesPulled, body.Position);
+          }
+          DebugLog($"EARLY_413_UPLOAD|iterations={early413Iterations}|status=413|max_ms={maxMs}|max_bytes_pulled={maxBytesPulled}");
+        }
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listener, port, serverStopCts, serverLoop);
+      }
+    }
+
+    // Cross-platform loopback verification of methods and of the redirect rules the handler
+    // applies on the native path:
+    //   - Zero-length GET stays GET, zero-length HEAD stays HEAD
+    //   - 301/302/303 POST -> GET, 303 HEAD stays HEAD; the caller's request is not modified and
+    //     response.RequestMessage is the final request
+    //   - 307 with a body is returned to the caller as a 307 response
+    //   - Same-origin redirect keeps credential headers; cross-origin drops Authorization,
+    //     Proxy-Authorization, Cookie, AppCheck, and API key while keeping other headers
+    //   - Redirect target with space is percent-encoded cleanly
+    //   - 10 redirects are followed, an 11th fails and is not retryable
+    //   - A caller-set Host header is dropped when the origin changes
+    //   - https -> http, userinfo, non-http(s) and missing Location are not followed
+    async Task InternalTestNativeHttpRedirectsAndMethods()
+    {
+      var listenerA = new TcpListener(IPAddress.Loopback, 0);
+      var listenerB = new TcpListener(IPAddress.Loopback, 0);
+      listenerA.Start();
+      listenerB.Start();
+      int portA = ((IPEndPoint)listenerA.LocalEndpoint).Port;
+      int portB = ((IPEndPoint)listenerB.LocalEndpoint).Port;
+      using var stopCts = new CancellationTokenSource();
+
+      string observedZeroGetMethod = null;
+      string observedZeroHeadMethod = null;
+      string observed301Method = null;
+      string observed303PostMethod = null;
+      string observed303HeadMethod = null;
+      string observedSameAuth = null;
+      string observedSpaceTarget = null;
+      ParsedLoopbackRequest observedCrossB = null;
+      ParsedLoopbackRequest observedSameOrigin307 = null;
+      int neverTargetRequests = 0;
+      int hopRequests = 0;
+
+      Task loopB = Task.Run(async () =>
+      {
+        while (!stopCts.IsCancellationRequested)
+        {
+          TcpClient c;
+          try { c = await listenerB.AcceptTcpClientAsync().ConfigureAwait(false); } catch { break; }
+          if (stopCts.IsCancellationRequested) { try { c.Close(); } catch { } break; }
+          _ = Task.Run(async () =>
+          {
+            using (c)
+            using (NetworkStream ns = c.GetStream())
+            {
+              try
+              {
+                var req = await ReadFullHttpRequestAsync(ns, readBody: false, stopCts.Token).ConfigureAwait(false);
+                if (req == null) return;
+                observedCrossB = req;
+                byte[] resp = Encoding.UTF8.GetBytes(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
+                await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+              }
+              catch { }
+            }
+          });
+        }
+      });
+
+      Task loopA = Task.Run(async () =>
+      {
+        while (!stopCts.IsCancellationRequested)
+        {
+          TcpClient c;
+          try { c = await listenerA.AcceptTcpClientAsync().ConfigureAwait(false); } catch { break; }
+          if (stopCts.IsCancellationRequested) { try { c.Close(); } catch { } break; }
+          _ = Task.Run(async () =>
+          {
+            using (c)
+            using (NetworkStream ns = c.GetStream())
+            {
+              try
+              {
+                var req = await ReadFullHttpRequestAsync(ns, readBody: false, stopCts.Token).ConfigureAwait(false);
+                if (req == null) return;
+                string rawResp;
+                if (req.Target == "/zero-get")
+                {
+                  observedZeroGetMethod = req.Method;
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                }
+                else if (req.Target == "/zero-head")
+                {
+                  observedZeroHeadMethod = req.Method;
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+                }
+                else if (req.Target == "/post-301")
+                {
+                  rawResp = "HTTP/1.1 301 Moved Permanently\r\nLocation: /after-301\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                else if (req.Target == "/after-301")
+                {
+                  observed301Method = req.Method;
+                  req.Headers.TryGetValue("Authorization", out observedSameAuth);
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n301";
+                }
+                else if (req.Target == "/post-303")
+                {
+                  rawResp = "HTTP/1.1 303 See Other\r\nLocation: /after-303-post\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                else if (req.Target == "/after-303-post")
+                {
+                  observed303PostMethod = req.Method;
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n303";
+                }
+                else if (req.Target == "/head-303")
+                {
+                  rawResp = "HTTP/1.1 303 See Other\r\nLocation: /after-303-head\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                else if (req.Target == "/after-303-head")
+                {
+                  observed303HeadMethod = req.Method;
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n";
+                }
+                else if (req.Target == "/body-307")
+                {
+                  rawResp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                else if (req.Target == "/never")
+                {
+                  Interlocked.Increment(ref neverTargetRequests);
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nnever";
+                }
+                else if (req.Target == "/same-307")
+                {
+                  rawResp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /same-307-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                else if (req.Target == "/same-307-final")
+                {
+                  observedSameOrigin307 = req;
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsame";
+                }
+                else if (req.Target.StartsWith("/hops/", StringComparison.Ordinal))
+                {
+                  // "/hops/<total>/<index>" redirects to the next index until index reaches total.
+                  Interlocked.Increment(ref hopRequests);
+                  string[] segments = req.Target.Split('/');
+                  int total = int.Parse(segments[2]);
+                  int index = int.Parse(segments[3]);
+                  rawResp = index < total
+                      ? $"HTTP/1.1 302 Found\r\nLocation: /hops/{total}/{index + 1}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                      : "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhops";
+                }
+                else if (req.Target == "/space-redir")
+                {
+                  rawResp = "HTTP/1.1 302 Found\r\nLocation: /path with space\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                else if (req.Target == "/path%20with%20space")
+                {
+                  observedSpaceTarget = req.Target;
+                  rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nspace";
+                }
+                else if (req.Target == "/cross-307")
+                {
+                  rawResp = $"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{portB}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                else
+                {
+                  rawResp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
+                byte[] resp = Encoding.UTF8.GetBytes(rawResp);
+                await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                if (req.Target == "/body-307")
+                {
+                  await LingeringCloseAsync(c, ns, stopCts.Token).ConfigureAwait(false);
+                }
+              }
+              catch { }
+            }
+          });
+        }
+      });
+
+      try
+      {
+        string baseA = $"http://127.0.0.1:{portA}";
+        using var client = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(10));
+
+        // 1. Zero-length GET stays GET and zero-length HEAD stays HEAD (A1).
+        using (var req = new HttpRequestMessage(HttpMethod.Get, baseA + "/zero-get"))
+        {
+          req.Content = new ByteArrayContent(Array.Empty<byte>());
+          using var resp = await client.SendAsync(req);
+          AssertEq("Zero-length GET status", (int)resp.StatusCode, 200);
+          AssertEq("Zero-length GET method", observedZeroGetMethod, "GET");
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Head, baseA + "/zero-head"))
+        {
+          req.Content = new ByteArrayContent(Array.Empty<byte>());
+          using var resp = await client.SendAsync(req);
+          AssertEq("Zero-length HEAD status", (int)resp.StatusCode, 200);
+          AssertEq("Zero-length HEAD method", observedZeroHeadMethod, "HEAD");
+        }
+        DebugLog($"ZERO_LENGTH_GET|method={observedZeroGetMethod}|head_method={observedZeroHeadMethod}");
+
+        // 2. 301 POST -> GET preserves same-origin Authorization.
+        using (var req = new HttpRequestMessage(HttpMethod.Post, baseA + "/post-301"))
+        {
+          req.Headers.TryAddWithoutValidation("Authorization", "Bearer same-secret");
+          req.Content = new ByteArrayContent(Array.Empty<byte>());
+          using var resp = await client.SendAsync(req);
+          AssertEq("301 POST->GET status", (int)resp.StatusCode, 200);
+          AssertEq("301 method", observed301Method, "GET");
+          AssertEq("301 same-origin Authorization", observedSameAuth, "Bearer same-secret");
+          // The redirect is followed on a copy: the caller's request keeps its method and URL, and
+          // the response points at the request that was answered.
+          AssertEq("301 caller request method unchanged", req.Method.Method, "POST");
+          AssertEq("301 caller request URL unchanged", req.RequestUri.AbsolutePath, "/post-301");
+          AssertEq("301 response request method", resp.RequestMessage.Method.Method, "GET");
+          AssertEq("301 response request URL", resp.RequestMessage.RequestUri.AbsolutePath, "/after-301");
+        }
+
+        // 3. 303 POST -> GET and 303 HEAD stays HEAD (A3, C1).
+        using (var resp = await client.PostAsync(baseA + "/post-303", new ByteArrayContent(Array.Empty<byte>())))
+        {
+          AssertEq("303 POST->GET status", (int)resp.StatusCode, 200);
+          AssertEq("303 POST method", observed303PostMethod, "GET");
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Head, baseA + "/head-303"))
+        using (var resp = await client.SendAsync(req))
+        {
+          AssertEq("303 HEAD status", (int)resp.StatusCode, 200);
+          AssertEq("303 HEAD kept as HEAD", observed303HeadMethod, "HEAD");
+        }
+
+        // 4. 307 with a body cannot be replayed: the 307 response is returned to the caller and the
+        //    Location is not requested.
+        using (var req = new HttpRequestMessage(HttpMethod.Post, baseA + "/body-307"))
+        {
+          req.Content = new StreamContent(new NonSeekableReadStream(Encoding.UTF8.GetBytes("cannot-replay")));
+          using var resp = await client.SendAsync(req);
+          AssertEq("307 with body status", (int)resp.StatusCode, 307);
+          Assert("307 with body keeps its Location header",
+              resp.Headers.TryGetValues("Location", out var locations307) &&
+              string.Join(",", locations307).EndsWith("/never", StringComparison.Ordinal));
+          AssertEq("307 with body response request URL", resp.RequestMessage.RequestUri.AbsolutePath, "/body-307");
+          AssertEq("307 with body must not request the Location", neverTargetRequests, 0);
+        }
+
+        // 5. Redirect target containing a space succeeds (C3).
+        using (var resp = await client.GetAsync(baseA + "/space-redir"))
+        {
+          AssertEq("Space redirect status", (int)resp.StatusCode, 200);
+          AssertEq("Space redirect target", observedSpaceTarget, "/path%20with%20space");
+        }
+
+        // 6. Cross-origin 307 drops Authorization, Proxy-Authorization, Cookie, AppCheck, and API
+        //    key; the same headers survive a same-origin 307.
+        void AddCredentialHeaders(HttpRequestMessage req)
+        {
+          req.Headers.TryAddWithoutValidation("Authorization", "Bearer top-secret");
+          req.Headers.TryAddWithoutValidation("Proxy-Authorization", "Basic proxy-secret");
+          req.Headers.TryAddWithoutValidation("Cookie", "sid=secret-cookie");
+          req.Headers.TryAddWithoutValidation("X-Firebase-AppCheck", "appcheck-secret");
+          req.Headers.TryAddWithoutValidation("x-goog-api-key", "apikey-secret");
+          req.Headers.TryAddWithoutValidation("X-Safe", "keep-me");
+        }
+        string HeaderOrNull(ParsedLoopbackRequest observed, string name)
+        {
+          return observed.Headers.TryGetValue(name, out string value) ? value : null;
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Get, baseA + "/cross-307"))
+        {
+          AddCredentialHeaders(req);
+          using var resp = await client.SendAsync(req);
+          AssertEq("Cross-origin 307 status", (int)resp.StatusCode, 200);
+          Assert("Cross-origin server B received request", observedCrossB != null);
+          Assert("Authorization stripped cross-origin", !observedCrossB.Headers.ContainsKey("Authorization"));
+          Assert("Proxy-Authorization stripped cross-origin", !observedCrossB.Headers.ContainsKey("Proxy-Authorization"));
+          Assert("Cookie stripped cross-origin", !observedCrossB.Headers.ContainsKey("Cookie"));
+          Assert("AppCheck stripped cross-origin", !observedCrossB.Headers.ContainsKey("X-Firebase-AppCheck"));
+          Assert("API key stripped cross-origin", !observedCrossB.Headers.ContainsKey("x-goog-api-key"));
+          AssertEq("Safe header preserved cross-origin", HeaderOrNull(observedCrossB, "X-Safe"), "keep-me");
+          Assert("Caller request keeps its credentials", req.Headers.Contains("Authorization"));
+        }
+        // A Host header set by the caller must not follow the request to another origin. (Whether
+        // a backend sends a caller-set Host at all differs, so only its absence is checked here;
+        // step 8 checks that it is kept same-origin.)
+        observedCrossB = null;
+        using (var req = new HttpRequestMessage(HttpMethod.Get, baseA + "/cross-307"))
+        {
+          req.Headers.Host = "caller-set-host.example.test";
+          using var resp = await client.SendAsync(req);
+          AssertEq("Cross-origin 307 with Host status", (int)resp.StatusCode, 200);
+          Assert("Cross-origin server B received the Host request", observedCrossB != null);
+          Assert("Caller-set Host dropped cross-origin",
+              HeaderOrNull(observedCrossB, "Host") != "caller-set-host.example.test");
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Get, baseA + "/same-307"))
+        {
+          AddCredentialHeaders(req);
+          using var resp = await client.SendAsync(req);
+          AssertEq("Same-origin 307 status", (int)resp.StatusCode, 200);
+          Assert("Same-origin 307 target received request", observedSameOrigin307 != null);
+          AssertEq("Authorization kept same-origin", HeaderOrNull(observedSameOrigin307, "Authorization"), "Bearer top-secret");
+          AssertEq("Proxy-Authorization kept same-origin", HeaderOrNull(observedSameOrigin307, "Proxy-Authorization"), "Basic proxy-secret");
+          AssertEq("Cookie kept same-origin", HeaderOrNull(observedSameOrigin307, "Cookie"), "sid=secret-cookie");
+          AssertEq("AppCheck kept same-origin", HeaderOrNull(observedSameOrigin307, "X-Firebase-AppCheck"), "appcheck-secret");
+          AssertEq("API key kept same-origin", HeaderOrNull(observedSameOrigin307, "x-goog-api-key"), "apikey-secret");
+          AssertEq("Safe header kept same-origin", HeaderOrNull(observedSameOrigin307, "X-Safe"), "keep-me");
+        }
+
+        // 7. Ten redirects are followed; an eleventh fails the request.
+        using (var resp = await client.GetAsync(baseA + "/hops/10/0"))
+        {
+          AssertEq("10 redirects status", (int)resp.StatusCode, 200);
+          AssertEq("10 redirects body", await resp.Content.ReadAsStringAsync(), "hops");
+          AssertEq("10 redirects request count", hopRequests, 11);
+        }
+        bool tooManyRedirects = false;
+        bool tooManyRedirectsFinal = false;
+        try
+        {
+          using var resp = await client.GetAsync(baseA + "/hops/11/0");
+        }
+        catch (HttpRequestException ex)
+        {
+          tooManyRedirects = true;
+          tooManyRedirectsFinal = FirebaseHttpMessageHandler.IsNonRetryableFailure(ex);
+        }
+        Assert("11 redirects must fail with HttpRequestException", tooManyRedirects);
+        Assert("11 redirects must be non-retryable", tooManyRedirectsFinal);
+
+        // 8. Rules that need an https origin or an unusual Location, checked on the function that
+        //    decides each hop (a loopback server cannot present a trusted certificate).
+        using (var req = new HttpRequestMessage(HttpMethod.Get, "https://origin.example.test/start"))
+        {
+          req.Headers.TryAddWithoutValidation("Authorization", "Bearer pure-secret");
+          req.Headers.Host = "caller-set-host.example.test";
+          Assert("https -> http must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "http://origin.example.test/next") == null);
+          Assert("Location with userinfo must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "https://user:pass@origin.example.test/next") == null);
+          Assert("Non-http(s) Location must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "ftp://origin.example.test/next") == null);
+          Assert("Missing Location must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, null) == null);
+          Assert("304 is not a redirect",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 304, "https://origin.example.test/next") == null);
+
+          HttpRequestMessage sameOrigin =
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "/next?page=2");
+          Assert("https same-origin redirect is followed", sameOrigin != null);
+          AssertEq("https same-origin target", sameOrigin.RequestUri.AbsoluteUri, "https://origin.example.test/next?page=2");
+          Assert("https same-origin keeps Authorization", sameOrigin.Headers.Contains("Authorization"));
+          AssertEq("https same-origin keeps a caller-set Host", sameOrigin.Headers.Host, "caller-set-host.example.test");
+
+          HttpRequestMessage otherPort =
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 302, "https://origin.example.test:8443/next");
+          Assert("https redirect to another port is followed", otherPort != null);
+          Assert("Port change drops Authorization", !otherPort.Headers.Contains("Authorization"));
+          Assert("Port change drops a caller-set Host", otherPort.Headers.Host == null);
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Post, "http://origin.example.test/submit"))
+        {
+          req.Content = new StringContent("payload");
+          Assert("308 with a body must not be followed",
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 308, "/moved") == null);
+          HttpRequestMessage upgraded =
+              FirebaseHttpMessageHandler.CreateRedirectRequest(req, 303, "https://origin.example.test/done");
+          Assert("http -> https is followed", upgraded != null);
+          AssertEq("303 after POST becomes GET", upgraded.Method.Method, "GET");
+          Assert("303 after POST drops the body", upgraded.Content == null);
+          AssertEq("Caller POST keeps its method", req.Method.Method, "POST");
+          Assert("Caller POST keeps its body", req.Content != null);
+        }
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listenerA, portA, stopCts, loopA);
+        await StopLoopbackListenerAsync(listenerB, portB, stopCts, loopB);
+      }
+    }
+
+    // Accept loop shared by the loopback servers below: reads the head of each request and hands
+    // it to handler together with its connection.
+    private static Task RunLoopbackServer(
+        TcpListener listener,
+        CancellationToken stopToken,
+        Func<ParsedLoopbackRequest, TcpClient, NetworkStream, Task> handler)
+    {
+      return Task.Run(async () =>
+      {
+        while (!stopToken.IsCancellationRequested)
+        {
+          TcpClient c;
+          try { c = await listener.AcceptTcpClientAsync().ConfigureAwait(false); } catch { break; }
+          if (stopToken.IsCancellationRequested) { try { c.Close(); } catch { } break; }
+          _ = Task.Run(async () =>
+          {
+            using (c)
+            using (NetworkStream ns = c.GetStream())
+            {
+              try
+              {
+                var req = await ReadFullHttpRequestAsync(ns, readBody: false, stopToken).ConfigureAwait(false);
+                if (req != null) await handler(req, c, ns).ConfigureAwait(false);
+              }
+              catch { }
+            }
+          });
+        }
+      });
+    }
+
+    // Loopback verification of how native error classes surface:
+    //   1. A request the transport rejects before any network I/O (invalid header value) fails
+    //      with FirebaseHttpInvalidRequestException in the chain, is non-retryable, and never
+    //      reaches the server. So does a URL with user information, which the handler refuses.
+    //   2. A connection reset in the middle of a response body fails with a transport exception
+    //      that stays retryable.
+    async Task InternalTestNativeHttpErrorMapping()
+    {
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      listener.Start();
+      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+      using var stopCts = new CancellationTokenSource();
+      int invalidHeaderRequests = 0;
+
+      Task serverLoop = RunLoopbackServer(listener, stopCts.Token, async (req, c, ns) =>
+      {
+        if (req.Target == "/invalid-header")
+        {
+          Interlocked.Increment(ref invalidHeaderRequests);
+          byte[] resp = Encoding.UTF8.GetBytes(
+              "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+          await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+        }
+        else if (req.Target == "/reset-mid-body")
+        {
+          byte[] resp = Encoding.UTF8.GetBytes(
+              "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n" +
+              "Content-Length: 4096\r\n\r\npartial-body");
+          await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+          await ns.FlushAsync().ConfigureAwait(false);
+          // Give the client time to take the headers and the partial body, then reset the
+          // connection: with a zero linger time Close sends RST instead of FIN.
+          await Task.Delay(200).ConfigureAwait(false);
+          c.LingerState = new LingerOption(true, 0);
+          c.Close();
+        }
+      });
+
+      try
+      {
+        string baseUrl = $"http://127.0.0.1:{port}";
+        using var client = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(10));
+
+        // 1. Invalid header value (a control character) is rejected before any network I/O.
+        Exception invalidEx = null;
+        try
+        {
+          using var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/invalid-header");
+          req.Headers.TryAddWithoutValidation("X-Firebase-Test-Invalid", "bad\u0001value");
+          using var resp = await client.SendAsync(req);
+        }
+        catch (Exception ex)
+        {
+          invalidEx = ex;
+        }
+        Assert("Invalid header value must fail the request", invalidEx != null);
+        DebugLog($"INVALID_REQUEST_CHECK|type={invalidEx.GetType().Name}|inner={invalidEx.InnerException?.GetType().Name}|msg={invalidEx.Message}");
+        Assert("Invalid header value must throw HttpRequestException", invalidEx is HttpRequestException);
+        bool hasInvalidRequestException = false;
+        for (Exception e = invalidEx; e != null; e = e.InnerException)
+        {
+          if (e is FirebaseHttpInvalidRequestException) hasInvalidRequestException = true;
+        }
+        Assert("Invalid header value must carry FirebaseHttpInvalidRequestException", hasInvalidRequestException);
+        Assert("Invalid header value must be non-retryable",
+            FirebaseHttpMessageHandler.IsNonRetryableFailure(invalidEx));
+        AssertEq("Invalid header value must not reach the server", invalidHeaderRequests, 0);
+
+        // 1b. User information in the request URL is refused by the handler itself, on every
+        //     backend, before any native call.
+        Exception userInfoEx = null;
+        try
+        {
+          using var resp = await client.GetAsync($"http://url-user:url-password@127.0.0.1:{port}/invalid-header");
+        }
+        catch (Exception ex)
+        {
+          userInfoEx = ex;
+        }
+        Assert("User information in the URL must fail the request", userInfoEx != null);
+        Assert("User information in the URL must throw HttpRequestException", userInfoEx is HttpRequestException);
+        Assert("User information in the URL must carry FirebaseHttpInvalidRequestException",
+            userInfoEx.InnerException is FirebaseHttpInvalidRequestException);
+        Assert("User information in the URL must be non-retryable",
+            FirebaseHttpMessageHandler.IsNonRetryableFailure(userInfoEx));
+        AssertEq("User information in the URL must not reach the server", invalidHeaderRequests, 0);
+
+        // 2. Connection reset in the middle of the response body. StorageHttpClient is not visible
+        //    to this assembly, so the retryable side is asserted through IsNonRetryableFailure.
+        int resetStatus = 0;
+        Exception resetEx = null;
+        try
+        {
+          using var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/reset-mid-body");
+          using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+          resetStatus = (int)resp.StatusCode;
+          using var stream = await resp.Content.ReadAsStreamAsync();
+          byte[] buf = new byte[1024];
+          while (await stream.ReadAsync(buf, 0, buf.Length) > 0) { }
+        }
+        catch (Exception ex)
+        {
+          resetEx = ex;
+        }
+        Assert("Connection reset mid-body must fail", resetEx != null);
+        DebugLog($"RESET_MID_BODY_CHECK|status={resetStatus}|type={resetEx.GetType().Name}|inner={resetEx.InnerException?.GetType().Name}|msg={resetEx.Message}");
+        Assert("Connection reset mid-body must be a transport exception",
+            resetEx is IOException || resetEx is HttpRequestException);
+        Assert("Connection reset mid-body must stay retryable",
+            !FirebaseHttpMessageHandler.IsNonRetryableFailure(resetEx));
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listener, port, stopCts, serverLoop);
+      }
+    }
+
+    // FirebaseHttpMessageHandler.ForceManagedForTesting routes the same loopback GET through the
+    // managed HttpClientHandler fallback, and the native transport is back once it is cleared.
+    async Task InternalTestNativeHttpForceManaged()
+    {
+      const string markerValue = "loopback-marker-7f3a";
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      listener.Start();
+      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+      using var stopCts = new CancellationTokenSource();
+
+      Task serverLoop = RunLoopbackServer(listener, stopCts.Token, async (req, c, ns) =>
+      {
+        byte[] resp = Encoding.UTF8.GetBytes(
+            "HTTP/1.1 200 OK\r\nX-Loopback-Marker: " + markerValue +
+            "\r\nContent-Length: 6\r\nConnection: close\r\n\r\nmarker");
+        await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+      });
+
+      // The native path returns content of a type nested in the handler; the managed path does not.
+      bool IsNativeResponse(HttpResponseMessage response)
+      {
+        return response.Content != null &&
+            response.Content.GetType().DeclaringType == typeof(FirebaseHttpMessageHandler);
+      }
+
+      try
+      {
+        string url = $"http://127.0.0.1:{port}/marker";
+        using var client = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(10));
+
+        Assert("Native transport must be active before forcing managed",
+            FirebaseHttpMessageHandler.IsNativeTransportActive);
+        using (var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
+        {
+          AssertEq("Native GET status", (int)resp.StatusCode, 200);
+          Assert("GET must use the native path before forcing managed", IsNativeResponse(resp));
+        }
+
+        FirebaseHttpMessageHandler.ForceManagedForTesting = true;
+        try
+        {
+          Assert("IsNativeTransportActive must be false while managed is forced",
+              !FirebaseHttpMessageHandler.IsNativeTransportActive);
+          using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+          AssertEq("Forced-managed GET status", (int)resp.StatusCode, 200);
+          AssertEq("Forced-managed GET marker header",
+              resp.Headers.TryGetValues("X-Loopback-Marker", out var markers) ? string.Join(",", markers) : null,
+              markerValue);
+          AssertEq("Forced-managed GET body", await resp.Content.ReadAsStringAsync(), "marker");
+          Assert("GET must use the managed path while forced", !IsNativeResponse(resp));
+        }
+        finally
+        {
+          FirebaseHttpMessageHandler.ForceManagedForTesting = false;
+        }
+
+        Assert("Native transport must be active again after the flag is cleared",
+            FirebaseHttpMessageHandler.IsNativeTransportActive);
+        using (var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
+        {
+          AssertEq("Native GET status after clearing the flag", (int)resp.StatusCode, 200);
+          Assert("GET must use the native path after clearing the flag", IsNativeResponse(resp));
+        }
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listener, port, stopCts, serverLoop);
+      }
+    }
+
+    // ---------------------------------------------------------------- WebSocket loopback
+    // Server side of RFC 6455 for the loopback tests of FirebaseWebSocket: opening handshake,
+    // frame reading (client frames are masked) and frame writing (server frames are not).
+
+    private sealed class LoopbackWebSocketFrame
+    {
+      public bool Fin;
+      public int Opcode;
+      public byte[] Payload;
+    }
+
+    private sealed class LoopbackWebSocket
+    {
+      public const int OpcodeContinuation = 0;
+      public const int OpcodeText = 1;
+      public const int OpcodeBinary = 2;
+      public const int OpcodeClose = 8;
+      public const int OpcodePing = 9;
+      public const int OpcodePong = 10;
+
+      private readonly NetworkStream _stream;
+
+      private LoopbackWebSocket(NetworkStream stream) { _stream = stream; }
+
+      // Answers a parsed upgrade request with 101, selecting subProtocol when it is not null.
+      public static async Task<LoopbackWebSocket> AcceptAsync(
+          ParsedLoopbackRequest request, NetworkStream stream, string subProtocol)
+      {
+        request.Headers.TryGetValue("Sec-WebSocket-Key", out string key);
+        string accept;
+        using (var sha1 = System.Security.Cryptography.SHA1.Create())
+        {
+          accept = Convert.ToBase64String(sha1.ComputeHash(
+              Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+        }
+        byte[] response = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Accept: " + accept + "\r\n" +
+            (subProtocol != null ? "Sec-WebSocket-Protocol: " + subProtocol + "\r\n" : "") + "\r\n");
+        await stream.WriteAsync(response, 0, response.Length).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
+        return new LoopbackWebSocket(stream);
+      }
+
+      public static byte[] ClosePayload(int code, string reason)
+      {
+        byte[] reasonBytes = Encoding.UTF8.GetBytes(reason);
+        byte[] payload = new byte[2 + reasonBytes.Length];
+        payload[0] = (byte)(code >> 8);
+        payload[1] = (byte)code;
+        Buffer.BlockCopy(reasonBytes, 0, payload, 2, reasonBytes.Length);
+        return payload;
+      }
+
+      private async Task<bool> ReadExactAsync(byte[] buffer, int count, CancellationToken ct)
+      {
+        int read = 0;
+        while (read < count)
+        {
+          int n = await _stream.ReadAsync(buffer, read, count - read, ct).ConfigureAwait(false);
+          if (n <= 0) return false;
+          read += n;
+        }
+        return true;
+      }
+
+      // Reads one frame, or returns null at the end of the stream.
+      public async Task<LoopbackWebSocketFrame> ReadFrameAsync(CancellationToken ct)
+      {
+        byte[] head = new byte[2];
+        if (!await ReadExactAsync(head, 2, ct).ConfigureAwait(false)) return null;
+        bool masked = (head[1] & 0x80) != 0;
+        long length = head[1] & 0x7F;
+        if (length >= 126)
+        {
+          byte[] extended = new byte[length == 126 ? 2 : 8];
+          if (!await ReadExactAsync(extended, extended.Length, ct).ConfigureAwait(false)) return null;
+          length = 0;
+          foreach (byte b in extended) length = (length << 8) | b;
+        }
+        byte[] mask = new byte[4];
+        if (masked && !await ReadExactAsync(mask, 4, ct).ConfigureAwait(false)) return null;
+        byte[] payload = new byte[length];
+        if (!await ReadExactAsync(payload, payload.Length, ct).ConfigureAwait(false)) return null;
+        if (masked)
+        {
+          for (int i = 0; i < payload.Length; i++) payload[i] ^= mask[i & 3];
+        }
+        return new LoopbackWebSocketFrame
+        {
+          Fin = (head[0] & 0x80) != 0,
+          Opcode = head[0] & 0x0F,
+          Payload = payload
+        };
+      }
+
+      // Reads a whole data message (fragments joined, pings answered) or a close frame. Returns
+      // null at the end of the stream.
+      public async Task<LoopbackWebSocketFrame> ReadMessageAsync(CancellationToken ct)
+      {
+        var body = new MemoryStream();
+        int opcode = OpcodeContinuation;
+        while (true)
+        {
+          LoopbackWebSocketFrame frame = await ReadFrameAsync(ct).ConfigureAwait(false);
+          if (frame == null || frame.Opcode == OpcodeClose) return frame;
+          if (frame.Opcode == OpcodePing)
+          {
+            await WriteFrameAsync(OpcodePong, true, frame.Payload).ConfigureAwait(false);
+            continue;
+          }
+          if (frame.Opcode == OpcodePong) continue;
+          if (frame.Opcode != OpcodeContinuation) opcode = frame.Opcode;
+          body.Write(frame.Payload, 0, frame.Payload.Length);
+          if (frame.Fin)
+          {
+            return new LoopbackWebSocketFrame { Fin = true, Opcode = opcode, Payload = body.ToArray() };
+          }
+        }
+      }
+
+      public async Task WriteFrameAsync(int opcode, bool fin, byte[] payload)
+      {
+        var frame = new MemoryStream(payload.Length + 10);
+        frame.WriteByte((byte)((fin ? 0x80 : 0) | opcode));
+        if (payload.Length < 126)
+        {
+          frame.WriteByte((byte)payload.Length);
+        }
+        else if (payload.Length <= 0xFFFF)
+        {
+          frame.WriteByte(126);
+          frame.WriteByte((byte)(payload.Length >> 8));
+          frame.WriteByte((byte)payload.Length);
+        }
+        else
+        {
+          frame.WriteByte(127);
+          for (int shift = 56; shift >= 0; shift -= 8) frame.WriteByte((byte)((long)payload.Length >> shift));
+        }
+        frame.Write(payload, 0, payload.Length);
+        await _stream.WriteAsync(frame.GetBuffer(), 0, (int)frame.Length).ConfigureAwait(false);
+        await _stream.FlushAsync().ConfigureAwait(false);
+      }
+    }
+
+    // What the loopback WebSocket server saw; one instance per test.
+    private sealed class LoopbackWebSocketObservations
+    {
+      public int UpgradeRequests;
+      public string TestHeader;
+      public string OfferedSubProtocols;
+      public int ClientCloseCode;
+      public string ClientCloseReason;
+      public readonly TaskCompletionSource<bool> ClientCloseSeen =
+          new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      public readonly TaskCompletionSource<bool> HangSocketClosed =
+          new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    // Loopback WebSocket server. The request path selects the behaviour:
+    //   /not-101       answers 403 instead of upgrading
+    //   /subprotocol   selects the second subprotocol the client offered, then echoes
+    //   /fragments     sends one text message in three fragments, then echoes
+    //   /server-close  sends a close frame (4001, "server-says-bye") and waits for the reply
+    //   /hang          sends nothing and reports when the client drops the connection
+    //   anything else  echoes every message; answers a close frame with the same payload
+    private static Task RunLoopbackWebSocketServer(
+        TcpListener listener, CancellationToken stopToken, LoopbackWebSocketObservations seen)
+    {
+      return RunLoopbackServer(listener, stopToken, async (req, c, ns) =>
+      {
+        Interlocked.Increment(ref seen.UpgradeRequests);
+        if (req.Target == "/not-101")
+        {
+          byte[] refuse = Encoding.ASCII.GetBytes(
+              "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          await ns.WriteAsync(refuse, 0, refuse.Length).ConfigureAwait(false);
+          return;
+        }
+
+        if (req.Headers.TryGetValue("X-Loopback-Test", out string testHeader)) seen.TestHeader = testHeader;
+        req.Headers.TryGetValue("Sec-WebSocket-Protocol", out string offered);
+        seen.OfferedSubProtocols = offered;
+        string selected = null;
+        if (req.Target == "/subprotocol" && offered != null)
+        {
+          string[] protocols = offered.Split(',');
+          selected = protocols[protocols.Length > 1 ? 1 : 0].Trim();
+        }
+        LoopbackWebSocket ws = await LoopbackWebSocket.AcceptAsync(req, ns, selected).ConfigureAwait(false);
+
+        void RecordClientClose(LoopbackWebSocketFrame close)
+        {
+          if (close.Payload.Length >= 2)
+          {
+            seen.ClientCloseCode = (close.Payload[0] << 8) | close.Payload[1];
+            seen.ClientCloseReason = Encoding.UTF8.GetString(close.Payload, 2, close.Payload.Length - 2);
+          }
+          seen.ClientCloseSeen.TrySetResult(true);
+        }
+
+        if (req.Target == "/hang")
+        {
+          try
+          {
+            while (await ws.ReadFrameAsync(stopToken).ConfigureAwait(false) != null) { }
+          }
+          catch { }
+          seen.HangSocketClosed.TrySetResult(true);
+          return;
+        }
+        if (req.Target == "/server-close")
+        {
+          await ws.WriteFrameAsync(LoopbackWebSocket.OpcodeClose, true,
+              LoopbackWebSocket.ClosePayload(4001, "server-says-bye")).ConfigureAwait(false);
+          LoopbackWebSocketFrame reply = await ws.ReadMessageAsync(stopToken).ConfigureAwait(false);
+          if (reply != null && reply.Opcode == LoopbackWebSocket.OpcodeClose) RecordClientClose(reply);
+          return;
+        }
+        if (req.Target == "/fragments")
+        {
+          await ws.WriteFrameAsync(LoopbackWebSocket.OpcodeText, false, Encoding.UTF8.GetBytes("frag")).ConfigureAwait(false);
+          await ws.WriteFrameAsync(LoopbackWebSocket.OpcodeContinuation, false, Encoding.UTF8.GetBytes("ment")).ConfigureAwait(false);
+          await ws.WriteFrameAsync(LoopbackWebSocket.OpcodeContinuation, true, Encoding.UTF8.GetBytes("ed")).ConfigureAwait(false);
+        }
+
+        while (true)
+        {
+          LoopbackWebSocketFrame message = await ws.ReadMessageAsync(stopToken).ConfigureAwait(false);
+          if (message == null) return;
+          if (message.Opcode == LoopbackWebSocket.OpcodeClose)
+          {
+            RecordClientClose(message);
+            await ws.WriteFrameAsync(LoopbackWebSocket.OpcodeClose, true, message.Payload).ConfigureAwait(false);
+            return;
+          }
+          await ws.WriteFrameAsync(message.Opcode, true, message.Payload).ConfigureAwait(false);
+        }
+      });
+    }
+
+    private sealed class ReceivedWebSocketMessage
+    {
+      public WebSocketMessageType Type;
+      public byte[] Data;
+      // ReceiveAsync calls it took, and how many of them had EndOfMessage false.
+      public int Calls;
+      public int PartialCalls;
+      public string Text { get { return Encoding.UTF8.GetString(Data); } }
+    }
+
+    // Receives one whole message (or the close) through a buffer of bufferSize bytes.
+    private static async Task<ReceivedWebSocketMessage> ReceiveWholeMessageAsync(
+        WebSocket socket, int bufferSize, CancellationToken ct)
+    {
+      var received = new ReceivedWebSocketMessage();
+      var data = new MemoryStream();
+      byte[] buffer = new byte[bufferSize];
+      while (true)
+      {
+        WebSocketReceiveResult result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+        received.Calls++;
+        received.Type = result.MessageType;
+        if (result.MessageType == WebSocketMessageType.Close) break;
+        data.Write(buffer, 0, result.Count);
+        if (result.EndOfMessage) break;
+        received.PartialCalls++;
+      }
+      received.Data = data.ToArray();
+      return received;
+    }
+
+    private static Task SendWebSocketTextAsync(WebSocket socket, string text, CancellationToken ct)
+    {
+      return socket.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(text)),
+          WebSocketMessageType.Text, true, ct);
+    }
+
+    // FirebaseWebSocket over the native transport against the loopback server: request headers,
+    // text and binary echo, a message sent in fragments by each side, a zero-length message, a
+    // 1 MiB echo, a receive through a small buffer, and the closing handshake started by the client.
+    async Task InternalTestNativeWebSocketEchoAndFraming()
+    {
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      listener.Start();
+      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+      using var stopCts = new CancellationTokenSource();
+      var seen = new LoopbackWebSocketObservations();
+      Task serverLoop = RunLoopbackWebSocketServer(listener, stopCts.Token, seen);
+
+      try
+      {
+        Assert("Native transport must be active for the WebSocket tests",
+            FirebaseHttpMessageHandler.IsNativeTransportActive);
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        CancellationToken ct = testCts.Token;
+        var headers = new Dictionary<string, string> { { "X-Loopback-Test", "ws-header-value" } };
+
+        using (WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(
+            new Uri($"ws://127.0.0.1:{port}/echo"), headers, null, ct))
+        {
+          Assert("Socket must be the native implementation", socket is FirebaseWebSocket);
+          AssertEq("State after connect", socket.State, WebSocketState.Open);
+          AssertEq("Request header reached the server", seen.TestHeader, "ws-header-value");
+          Assert("No subprotocol was negotiated", socket.SubProtocol == null);
+          Assert("No close status while open", socket.CloseStatus == null);
+
+          // Text echo.
+          await SendWebSocketTextAsync(socket, "hello-text", ct);
+          ReceivedWebSocketMessage text = await ReceiveWholeMessageAsync(socket, 4096, ct);
+          AssertEq("Text echo type", text.Type, WebSocketMessageType.Text);
+          AssertEq("Text echo payload", text.Text, "hello-text");
+
+          // Binary echo.
+          byte[] binary = { 0, 1, 2, 127, 128, 255 };
+          await socket.SendAsync(new ArraySegment<byte>(binary), WebSocketMessageType.Binary, true, ct);
+          ReceivedWebSocketMessage binaryEcho = await ReceiveWholeMessageAsync(socket, 4096, ct);
+          AssertEq("Binary echo type", binaryEcho.Type, WebSocketMessageType.Binary);
+          Assert("Binary echo payload", binaryEcho.Data.SequenceEqual(binary));
+
+          // A message the client sends in two fragments arrives at the server as one message.
+          await socket.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes("client-")),
+              WebSocketMessageType.Text, false, ct);
+          await socket.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes("fragmented")),
+              WebSocketMessageType.Text, true, ct);
+          ReceivedWebSocketMessage joined = await ReceiveWholeMessageAsync(socket, 4096, ct);
+          AssertEq("Client fragments echo", joined.Text, "client-fragmented");
+
+          // Zero-length message.
+          await socket.SendAsync(new ArraySegment<byte>(Array.Empty<byte>()), WebSocketMessageType.Binary, true, ct);
+          WebSocketReceiveResult empty = await socket.ReceiveAsync(new ArraySegment<byte>(new byte[16]), ct);
+          AssertEq("Zero-length message count", empty.Count, 0);
+          Assert("Zero-length message ends the message", empty.EndOfMessage);
+          AssertEq("Zero-length message type", empty.MessageType, WebSocketMessageType.Binary);
+
+          // 1 MiB echo.
+          byte[] large = new byte[1024 * 1024];
+          for (int i = 0; i < large.Length; i++) large[i] = (byte)((i * 13 + 5) & 0xFF);
+          await socket.SendAsync(new ArraySegment<byte>(large), WebSocketMessageType.Binary, true, ct);
+          ReceivedWebSocketMessage largeEcho = await ReceiveWholeMessageAsync(socket, 64 * 1024, ct);
+          AssertEq("1 MiB echo length", largeEcho.Data.Length, large.Length);
+          Assert("1 MiB echo payload", largeEcho.Data.SequenceEqual(large));
+
+          // A 1000 byte message through a 100 byte buffer: EndOfMessage only on the last call.
+          string thousand = new string('x', 990) + "0123456789";
+          await SendWebSocketTextAsync(socket, thousand, ct);
+          ReceivedWebSocketMessage small = await ReceiveWholeMessageAsync(socket, 100, ct);
+          AssertEq("Small-buffer receive payload", small.Text, thousand);
+          Assert($"Small-buffer receive must take at least 10 calls, took {small.Calls}", small.Calls >= 10);
+          AssertEq("Small-buffer receive: every call but the last is partial", small.PartialCalls, small.Calls - 1);
+
+          // Closing handshake started by the client.
+          await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "client-done", ct);
+          AssertEq("State after CloseAsync", socket.State, WebSocketState.Closed);
+          AssertEq("Close status after CloseAsync", socket.CloseStatus, (WebSocketCloseStatus?)WebSocketCloseStatus.NormalClosure);
+          AssertEq("Close description after CloseAsync", socket.CloseStatusDescription, "client-done");
+          Task closeSeen = await Task.WhenAny(seen.ClientCloseSeen.Task, Task.Delay(3000));
+          Assert("Server must receive the client's close frame", closeSeen == seen.ClientCloseSeen.Task);
+          AssertEq("Close code the server received", seen.ClientCloseCode, 1000);
+          AssertEq("Close reason the server received", seen.ClientCloseReason, "client-done");
+
+          bool sendAfterCloseFailed = false;
+          try
+          {
+            await SendWebSocketTextAsync(socket, "too-late", ct);
+          }
+          catch (WebSocketException)
+          {
+            sendAfterCloseFailed = true;
+          }
+          Assert("Send after close must throw WebSocketException", sendAfterCloseFailed);
+        }
+
+        // A message the server sends in three fragments is received as one message.
+        using (WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(
+            new Uri($"ws://127.0.0.1:{port}/fragments"), null, null, ct))
+        {
+          ReceivedWebSocketMessage fragmented = await ReceiveWholeMessageAsync(socket, 4096, ct);
+          AssertEq("Server fragments type", fragmented.Type, WebSocketMessageType.Text);
+          AssertEq("Server fragments payload", fragmented.Text, "fragmented");
+          await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "fragments-done", ct);
+        }
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listener, port, stopCts, serverLoop);
+      }
+    }
+
+    // FirebaseWebSocket closing and failure paths: close started by the server, cancellation of
+    // a pending receive, refused connection, a response other than 101, a URL with user
+    // information, and subprotocol negotiation.
+    async Task InternalTestNativeWebSocketCloseAndErrors()
+    {
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      listener.Start();
+      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+      using var stopCts = new CancellationTokenSource();
+      var seen = new LoopbackWebSocketObservations();
+      Task serverLoop = RunLoopbackWebSocketServer(listener, stopCts.Token, seen);
+
+      try
+      {
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        CancellationToken ct = testCts.Token;
+        string baseUrl = $"ws://127.0.0.1:{port}";
+
+        // 1. Close started by the server: ReceiveAsync returns a Close result with its code and
+        //    reason, and the client completes the handshake.
+        using (WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(
+            new Uri(baseUrl + "/server-close"), null, null, ct))
+        {
+          WebSocketReceiveResult close = await socket.ReceiveAsync(new ArraySegment<byte>(new byte[256]), ct);
+          AssertEq("Server close message type", close.MessageType, WebSocketMessageType.Close);
+          AssertEq("Server close status on the result", close.CloseStatus, (WebSocketCloseStatus?)4001);
+          AssertEq("Server close description on the result", close.CloseStatusDescription, "server-says-bye");
+          AssertEq("Server close status on the socket", socket.CloseStatus, (WebSocketCloseStatus?)4001);
+          AssertEq("Server close description on the socket", socket.CloseStatusDescription, "server-says-bye");
+          AssertEq("State after the server's close", socket.State, WebSocketState.CloseReceived);
+          await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "client-ack", ct);
+          AssertEq("State after answering the server's close", socket.State, WebSocketState.Closed);
+        }
+
+        // 2. Cancelling a pending receive aborts the socket and drops the connection.
+        using (WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(
+            new Uri(baseUrl + "/hang"), null, null, ct))
+        using (var receiveCts = new CancellationTokenSource())
+        {
+          Task<WebSocketReceiveResult> pending = socket.ReceiveAsync(new ArraySegment<byte>(new byte[256]), receiveCts.Token);
+          await Task.Delay(100);
+          Assert("Receive must still be pending before the cancel", !pending.IsCompleted);
+          var sw = System.Diagnostics.Stopwatch.StartNew();
+          receiveCts.Cancel();
+          bool canceled = false;
+          try
+          {
+            await pending;
+          }
+          catch (OperationCanceledException)
+          {
+            canceled = true;
+          }
+          sw.Stop();
+          Assert("Canceled receive must throw OperationCanceledException", canceled);
+          Assert($"Canceled receive took too long: {sw.ElapsedMilliseconds}ms", sw.ElapsedMilliseconds < 3000);
+          AssertEq("State after a canceled receive", socket.State, WebSocketState.Aborted);
+          Task dropped = await Task.WhenAny(seen.HangSocketClosed.Task, Task.Delay(3000));
+          Assert("Server must see the connection drop after the cancel", dropped == seen.HangSocketClosed.Task);
+        }
+
+        // 3. Connection refused: nothing listens on the port of a listener that was stopped.
+        var closedListener = new TcpListener(IPAddress.Loopback, 0);
+        closedListener.Start();
+        int closedPort = ((IPEndPoint)closedListener.LocalEndpoint).Port;
+        closedListener.Stop();
+        Exception refused = null;
+        try
+        {
+          using WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(
+              new Uri($"ws://127.0.0.1:{closedPort}/echo"), null, null, ct);
+        }
+        catch (Exception ex)
+        {
+          refused = ex;
+        }
+        Assert("Refused connection must fail", refused != null);
+        DebugLog($"WEBSOCKET_REFUSED|type={refused.GetType().Name}|inner={refused.InnerException?.GetType().Name}|msg={refused.Message}");
+        Assert("Refused connection must throw WebSocketException", refused is WebSocketException);
+        Assert("Refused connection must carry the transport exception", refused.InnerException is HttpRequestException);
+
+        // 4. A response other than 101 fails the connect.
+        Exception notUpgraded = null;
+        try
+        {
+          using WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(
+              new Uri(baseUrl + "/not-101"), null, null, ct);
+        }
+        catch (Exception ex)
+        {
+          notUpgraded = ex;
+        }
+        Assert("Non-101 response must fail", notUpgraded != null);
+        DebugLog($"WEBSOCKET_NOT_101|type={notUpgraded.GetType().Name}|inner={notUpgraded.InnerException?.GetType().Name}|msg={notUpgraded.Message}");
+        Assert("Non-101 response must throw WebSocketException", notUpgraded is WebSocketException);
+
+        // 4b. User information in the URL is refused before any connection is made.
+        int upgradeRequestsBefore = seen.UpgradeRequests;
+        Exception userInfo = null;
+        try
+        {
+          using WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(
+              new Uri($"ws://url-user:url-password@127.0.0.1:{port}/echo"), null, null, ct);
+        }
+        catch (Exception ex)
+        {
+          userInfo = ex;
+        }
+        Assert("User information in a WebSocket URL must fail", userInfo != null);
+        Assert("User information in a WebSocket URL must throw WebSocketException", userInfo is WebSocketException);
+        Assert("User information in a WebSocket URL must be non-retryable",
+            FirebaseHttpMessageHandler.IsNonRetryableFailure(userInfo));
+        AssertEq("User information in a WebSocket URL must not reach the server",
+            seen.UpgradeRequests, upgradeRequestsBefore);
+
+        // 5. Subprotocol negotiation: the server selects the second one offered.
+        using (WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(
+            new Uri(baseUrl + "/subprotocol"), null, new[] { "chat.v1", "chat.v2" }, ct))
+        {
+          Assert("Both subprotocols must be offered",
+              seen.OfferedSubProtocols != null && seen.OfferedSubProtocols.Contains("chat.v1") &&
+              seen.OfferedSubProtocols.Contains("chat.v2"));
+          AssertEq("Negotiated subprotocol", socket.SubProtocol, "chat.v2");
+          await SendWebSocketTextAsync(socket, "with-subprotocol", ct);
+          ReceivedWebSocketMessage echo = await ReceiveWholeMessageAsync(socket, 4096, ct);
+          AssertEq("Echo with a subprotocol", echo.Text, "with-subprotocol");
+          await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "subprotocol-done", ct);
+        }
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listener, port, stopCts, serverLoop);
+      }
+    }
+
+    // Eight native WebSockets open at once, and the same echo through ClientWebSocket when
+    // FirebaseHttpMessageHandler.ForceManagedForTesting is set.
+    async Task InternalTestNativeWebSocketConcurrentAndManaged()
+    {
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      listener.Start();
+      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+      using var stopCts = new CancellationTokenSource();
+      var seen = new LoopbackWebSocketObservations();
+      Task serverLoop = RunLoopbackWebSocketServer(listener, stopCts.Token, seen);
+
+      try
+      {
+        using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        CancellationToken ct = testCts.Token;
+        var echoUri = new Uri($"ws://127.0.0.1:{port}/echo");
+
+        // 1. Eight sockets at once, each with its own payload.
+        const int socketCount = 8;
+        WebSocket[] sockets = await Task.WhenAll(Enumerable.Range(0, socketCount).Select(
+            _ => Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(echoUri, null, null, ct)));
+        try
+        {
+          ReceivedWebSocketMessage[] echoes = await Task.WhenAll(sockets.Select(async (socket, index) =>
+          {
+            await SendWebSocketTextAsync(socket, $"socket-{index}-payload", ct);
+            return await ReceiveWholeMessageAsync(socket, 4096, ct);
+          }));
+          for (int i = 0; i < socketCount; i++)
+          {
+            Assert($"Socket {i} must be the native implementation", sockets[i] is FirebaseWebSocket);
+            AssertEq($"Socket {i} echo", echoes[i].Text, $"socket-{i}-payload");
+          }
+          await Task.WhenAll(sockets.Select(
+              socket => socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "concurrent-done", ct)));
+          for (int i = 0; i < socketCount; i++)
+          {
+            AssertEq($"Socket {i} state after close", sockets[i].State, WebSocketState.Closed);
+          }
+        }
+        finally
+        {
+          foreach (WebSocket socket in sockets) socket.Dispose();
+        }
+
+        // 2. The same echo on the managed path.
+        FirebaseHttpMessageHandler.ForceManagedForTesting = true;
+        try
+        {
+          var headers = new Dictionary<string, string> { { "X-Loopback-Test", "managed-header-value" } };
+          using WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(echoUri, headers, null, ct);
+          Assert("Forced-managed socket must be a ClientWebSocket", socket is ClientWebSocket);
+          AssertEq("Forced-managed request header reached the server", seen.TestHeader, "managed-header-value");
+          await SendWebSocketTextAsync(socket, "managed-text", ct);
+          ReceivedWebSocketMessage text = await ReceiveWholeMessageAsync(socket, 4096, ct);
+          AssertEq("Forced-managed text echo type", text.Type, WebSocketMessageType.Text);
+          AssertEq("Forced-managed text echo", text.Text, "managed-text");
+          byte[] binary = { 9, 8, 7, 250 };
+          await socket.SendAsync(new ArraySegment<byte>(binary), WebSocketMessageType.Binary, true, ct);
+          ReceivedWebSocketMessage binaryEcho = await ReceiveWholeMessageAsync(socket, 4096, ct);
+          Assert("Forced-managed binary echo", binaryEcho.Data.SequenceEqual(binary));
+          await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "managed-done", ct);
+          AssertEq("Forced-managed state after close", socket.State, WebSocketState.Closed);
+        }
+        finally
+        {
+          FirebaseHttpMessageHandler.ForceManagedForTesting = false;
+        }
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listener, port, stopCts, serverLoop);
+      }
+    }
+
+    // UNVERIFIED MODEL NAME. No code or test in this repository names a Live model; this name
+    // appears only in a comment in LiveSessionResponse.cs. Replace it if the backend rejects it.
+    private const string LiveTestModelName = "gemini-3.1-flash-live-preview";
+
+    // One Live turn against the real backend (connect, send a text turn, receive at least one
+    // response, close), first on the native WebSocket transport and then on ClientWebSocket.
+    async Task TestLiveSessionNativeAndManaged()
+    {
+      async Task RunTurnAsync(string transport)
+      {
+        LiveGenerativeModel model = GetFirebaseAI(Backend.GoogleAI).GetLiveModel(
+            LiveTestModelName,
+            liveGenerationConfig: new LiveGenerationConfig(
+                responseModalities: new[] { ResponseModality.Audio }));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using LiveSession session = await model.ConnectAsync(cancellationToken: cts.Token);
+        await session.SendAsync(
+            ModelContent.Text("Say the word hello."), turnComplete: true, cancellationToken: cts.Token);
+        int responses = 0;
+        await foreach (LiveSessionResponse response in session.ReceiveAsync(cts.Token))
+        {
+          responses++;
+        }
+        DebugLog($"LIVE_SESSION|transport={transport}|responses={responses}");
+        Assert($"Live session ({transport}) must deliver at least one response", responses >= 1);
+        await session.CloseAsync(cts.Token);
+      }
+
+      Assert("Native transport must be active for the Live session test",
+          FirebaseHttpMessageHandler.IsNativeTransportActive);
+      await RunTurnAsync("native");
+
+      FirebaseHttpMessageHandler.ForceManagedForTesting = true;
+      try
+      {
+        await RunTurnAsync("managed");
+      }
+      finally
+      {
+        FirebaseHttpMessageHandler.ForceManagedForTesting = false;
+      }
+    }
+
+    // ---------------------------------------------------------------- HTTP probes
+    // Measurements that need the public internet. They are not in the automated list: Start() runs
+    // them instead of it only when the FIREBASE_HTTP_PROBES environment variable is set.
+
+    private static bool HttpProbesEnabled
+    {
+      get { return !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FIREBASE_HTTP_PROBES")); }
+    }
+
+#if UNITY_EDITOR_LINUX || (UNITY_STANDALONE_LINUX && !UNITY_EDITOR)
+    private const string ProbeLibC = "libc.so.6";
+#elif (UNITY_IOS || UNITY_TVOS) && !UNITY_EDITOR
+    // Avoid "__Internal": IL2CPP emits an `extern "C" int32_t getrusage(int32_t, intptr_t)`
+    // forward declaration that conflicts with `<sys/resource.h>` in the iOS/tvOS SDK.
+    private const string ProbeLibC = "/usr/lib/libSystem.B.dylib";
+#else
+    private const string ProbeLibC = "libc";
+#endif
+
+#if UNITY_ANDROID || UNITY_IOS || UNITY_TVOS || UNITY_STANDALONE_OSX || UNITY_STANDALONE_LINUX || UNITY_EDITOR_OSX || UNITY_EDITOR_LINUX
+    [DllImport(ProbeLibC, EntryPoint = "getrusage")]
+    private static extern int GetResourceUsage(int who, IntPtr usage);
+#endif
+
+    // User plus system CPU time this process has used, in seconds (getrusage). Zero on platforms
+    // without getrusage.
+    private static double ProcessCpuSeconds()
+    {
+#if UNITY_ANDROID || UNITY_IOS || UNITY_TVOS || UNITY_STANDALONE_OSX || UNITY_STANDALONE_LINUX || UNITY_EDITOR_OSX || UNITY_EDITOR_LINUX
+      // struct rusage starts with two struct timeval: ru_utime, then ru_stime. tv_sec is pointer
+      // sized. tv_usec is pointer sized too, except on Apple platforms where it is 32 bits plus
+      // padding; its value is below 1e6 and these targets are little endian, so the low 32 bits
+      // are read in both layouts.
+      IntPtr usage = Marshal.AllocHGlobal(512);
+      try
+      {
+        if (GetResourceUsage(0 /* RUSAGE_SELF */, usage) != 0) return 0;
+        int word = IntPtr.Size;
+        double seconds = 0;
+        for (int timeval = 0; timeval < 2; timeval++)
+        {
+          int offset = timeval * 2 * word;
+          long wholeSeconds = word == 8 ? Marshal.ReadInt64(usage, offset) : Marshal.ReadInt32(usage, offset);
+          seconds += wholeSeconds + Marshal.ReadInt32(usage, offset + word) / 1e6;
+        }
+        return seconds;
+      }
+      catch (Exception)
+      {
+        // No libc to bind to, for example a Windows Editor with a mobile build target.
+        return 0;
+      }
+      finally
+      {
+        Marshal.FreeHGlobal(usage);
+      }
+#else
+      return 0;
+#endif
+    }
+
+    // Value of "key=value" in a Cloudflare /cdn-cgi/trace body.
+    private static string TraceValue(string trace, string key)
+    {
+      foreach (string line in trace.Split('\n'))
+      {
+        if (line.StartsWith(key + "=", StringComparison.Ordinal))
+        {
+          return line.Substring(key.Length + 1).Trim();
+        }
+      }
+      return "missing";
+    }
+
+    // Logs the TLS version and key exchange each HTTP client negotiates with a server that offers
+    // a post-quantum hybrid group, one "KEXPROBE|<client>|tls=<v>|kex=<v>" line per client, plus
+    // the CPU and wall time of each fetch as "CPUPROBE|<client>|cpu_s=<v>|wall_ms=<v>".
+    async Task ProbeHttpTlsKeyExchange()
+    {
+      const string traceUrl = "https://www.cloudflare.com/cdn-cgi/trace";
+      var invariant = System.Globalization.CultureInfo.InvariantCulture;
+
+      async Task ProbeClientAsync(string clientName, Func<Task<string>> fetchTrace)
+      {
+        string tls = "error";
+        string kex = "error";
+        string error = "";
+        double cpuBefore = ProcessCpuSeconds();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+          string trace = await fetchTrace();
+          tls = TraceValue(trace, "tls");
+          kex = TraceValue(trace, "kex");
+        }
+        catch (Exception ex)
+        {
+          error = $"|error={ex.GetType().Name}: {ex.Message}";
+        }
+        sw.Stop();
+        double cpuSeconds = ProcessCpuSeconds() - cpuBefore;
+        DebugLog($"KEXPROBE|{clientName}|tls={tls}|kex={kex}{error}");
+        DebugLog($"CPUPROBE|{clientName}|cpu_s={cpuSeconds.ToString("F4", invariant)}|wall_ms={sw.ElapsedMilliseconds}");
+      }
+
+      await ProbeClientAsync("managed", async () =>
+      {
+        using var managedClient = new HttpClient(new HttpClientHandler());
+        return await managedClient.GetStringAsync(traceUrl);
+      });
+
+      // Labelled by what actually carries the request, in case the native library is missing.
+      string nativeName = FirebaseHttpMessageHandler.IsNativeTransportActive ? "native" : "native-unavailable";
+      await ProbeClientAsync(nativeName, async () =>
+      {
+        using var nativeClient = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(30));
+        return await nativeClient.GetStringAsync(traceUrl);
+      });
+
+      await ProbeClientAsync("unitywebrequest", () =>
+      {
+        var tcs = new TaskCompletionSource<string>();
+        UnityWebRequest request = UnityWebRequest.Get(traceUrl);
+        request.SendWebRequest().completed += (_) =>
+        {
+          try
+          {
+            if (request.result == UnityWebRequest.Result.Success)
+            {
+              tcs.TrySetResult(request.downloadHandler.text);
+            }
+            else
+            {
+              tcs.TrySetException(new Exception(request.error));
+            }
+          }
+          finally
+          {
+            request.Dispose();
+          }
+        };
+        return tcs.Task;
+      });
+    }
+
+    // Cross-platform large streaming, TLS error classification, and 100 start-and-cancel stress (T5):
+    //   1. 1 MiB unknown-length chunked upload verified byte-for-byte.
+    //   2. 4 MiB download with slow reader verified byte-for-byte.
+    //   3. Failed TLS handshake reported as a retryable HttpRequestException.
+    //   4. 100 start-and-cancel cycles with thread/memory baseline check.
+    async Task InternalTestNativeHttpLargeStreamingAndStress()
+    {
+      const int uploadSize = 1024 * 1024;      // 1 MiB chunked
+      const int downloadSize = 4 * 1024 * 1024; // 4 MiB slow reader
+      byte[] expectedUpload = new byte[uploadSize];
+      for (int i = 0; i < uploadSize; i++) expectedUpload[i] = (byte)((i * 31 + 7) & 0xFF);
+      byte[] expectedDownload = new byte[downloadSize];
+      for (int i = 0; i < downloadSize; i++) expectedDownload[i] = (byte)((i * 17 + 3) & 0xFF);
+
+      byte[] receivedUpload = null;
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      listener.Start();
+      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+      var tlsListener = new TcpListener(IPAddress.Loopback, 0);
+      tlsListener.Start();
+      int tlsPort = ((IPEndPoint)tlsListener.LocalEndpoint).Port;
+
+      using var stopCts = new CancellationTokenSource();
+
+      Task serverLoop = Task.Run(async () =>
+      {
+        while (!stopCts.IsCancellationRequested)
+        {
+          TcpClient c;
+          try { c = await listener.AcceptTcpClientAsync().ConfigureAwait(false); } catch { break; }
+          if (stopCts.IsCancellationRequested) { try { c.Close(); } catch { } break; }
+          _ = Task.Run(async () =>
+          {
+            using (c)
+            using (NetworkStream ns = c.GetStream())
+            {
+              try
+              {
+                var req = await ReadFullHttpRequestAsync(ns, readBody: true, stopCts.Token).ConfigureAwait(false);
+                if (req == null) return;
+                if (req.Method == "PUT" && req.Target == "/chunked-upload")
+                {
+                  receivedUpload = req.Body;
+                  byte[] resp = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                  await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
+                }
+                else if (req.Method == "GET" && req.Target == "/download-4m")
+                {
+                  byte[] hdr = Encoding.UTF8.GetBytes(
+                      $"HTTP/1.1 200 OK\r\nContent-Length: {downloadSize}\r\nConnection: close\r\n\r\n");
+                  await ns.WriteAsync(hdr, 0, hdr.Length).ConfigureAwait(false);
+                  int sent = 0;
+                  while (sent < downloadSize)
+                  {
+                    int slice = Math.Min(65536, downloadSize - sent);
+                    await ns.WriteAsync(expectedDownload, sent, slice, stopCts.Token).ConfigureAwait(false);
+                    sent += slice;
+                  }
+                }
+                else if (req.Method == "GET" && req.Target == "/hang-cancel")
+                {
+                  byte[] hdr = Encoding.UTF8.GetBytes(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                  await ns.WriteAsync(hdr, 0, hdr.Length).ConfigureAwait(false);
+                  await ns.FlushAsync().ConfigureAwait(false);
+                  byte[] sink = new byte[64];
+                  try { await ns.ReadAsync(sink, 0, sink.Length, stopCts.Token).ConfigureAwait(false); } catch { }
+                }
+              }
+              catch { }
+            }
+          });
+        }
+      });
+
+      int tlsServerAccepts = 0;
+      Task tlsLoop = Task.Run(async () =>
+      {
+        byte[] tlsAlert = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 };
+        while (!stopCts.IsCancellationRequested)
+        {
+          TcpClient c;
+          try { c = await tlsListener.AcceptTcpClientAsync().ConfigureAwait(false); } catch { break; }
+          if (stopCts.IsCancellationRequested) { try { c.Close(); } catch { } break; }
+          _ = Task.Run(async () =>
+          {
+            using (c)
+            using (NetworkStream ns = c.GetStream())
+            {
+              try
+              {
+                Interlocked.Increment(ref tlsServerAccepts);
+                byte[] buf = new byte[512];
+                await ns.ReadAsync(buf, 0, buf.Length, stopCts.Token).ConfigureAwait(false);
+                await ns.WriteAsync(tlsAlert, 0, tlsAlert.Length, stopCts.Token).ConfigureAwait(false);
+                try { c.Client.Shutdown(SocketShutdown.Send); } catch { }
+              }
+              catch { }
+            }
+          });
+        }
+      });
+
+      try
+      {
+        string baseUrl = $"http://127.0.0.1:{port}";
+        using var client = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(30));
+
+        // 1. 1 MiB unknown-length chunked upload verified byte-for-byte.
+        using (var req = new HttpRequestMessage(HttpMethod.Put, baseUrl + "/chunked-upload"))
+        {
+          req.Content = new StreamContent(new NonSeekableReadStream(expectedUpload));
+          req.Content.Headers.TryAddWithoutValidation("Content-Type", "application/octet-stream");
+          using var resp = await client.SendAsync(req);
+          AssertEq("1 MiB chunked upload status", (int)resp.StatusCode, 200);
+          AssertEq("1 MiB chunked upload response", await resp.Content.ReadAsStringAsync(), "ok");
+        }
+        Assert("1 MiB chunked upload received", receivedUpload != null && receivedUpload.Length == uploadSize);
+        for (int i = 0; i < uploadSize; i += 4093)
+        {
+          AssertEq($"1 MiB chunked upload byte {i}", receivedUpload[i], expectedUpload[i]);
+        }
+
+        // 2. 4 MiB download with slow reader verified byte-for-byte.
+        using (var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/download-4m"))
+        using (var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead))
+        using (var stream = await resp.Content.ReadAsStreamAsync())
+        {
+          AssertEq("4 MiB download status", (int)resp.StatusCode, 200);
+          byte[] rbuf = new byte[65536];
+          int total = 0;
+          int reads = 0;
+          while (true)
+          {
+            int n = await stream.ReadAsync(rbuf, 0, rbuf.Length);
+            if (n <= 0) break;
+            for (int i = 0; i < n; i += 4093)
+            {
+              AssertEq($"4 MiB download byte {total + i}", rbuf[i], expectedDownload[total + i]);
+            }
+            total += n;
+            reads++;
+            if ((reads % 8) == 0) await Task.Delay(5);
+          }
+          AssertEq("4 MiB download total bytes", total, downloadSize);
+        }
+
+        // 3. A failed TLS handshake is a connect-class failure: it throws HttpRequestException and
+        //    stays retryable. Only a certificate or host name verification failure is final.
+        bool caughtTls = false;
+        bool tlsNonRetryable = false;
+        try
+        {
+          using var resp = await client.GetAsync($"https://127.0.0.1:{tlsPort}/bad-tls");
+        }
+        catch (HttpRequestException ex)
+        {
+          caughtTls = true;
+          tlsNonRetryable = FirebaseHttpMessageHandler.IsNonRetryableFailure(ex);
+          DebugLog($"BAD_TLS_CHECK|non_retryable={tlsNonRetryable}|inner={ex.InnerException?.GetType().Name}|msg={ex.Message}");
+        }
+        Assert("TLS handshake failure must throw HttpRequestException", caughtTls);
+        Assert("TLS handshake failure must stay retryable", !tlsNonRetryable);
+
+        // 4. 100 start-and-cancel cycles checking thread count & managed memory stability.
+        int TryGetThreadCount()
+        {
+          try { return System.Diagnostics.Process.GetCurrentProcess().Threads.Count; }
+          catch { return -1; }
+        }
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        long memBefore = GC.GetTotalMemory(true);
+        int threadsBefore = TryGetThreadCount();
+        for (int i = 0; i < 100; i++)
+        {
+          using var cts = new CancellationTokenSource();
+          using var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/hang-cancel");
+          Task<HttpResponseMessage> t = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+          cts.Cancel();
+          try
+          {
+            using var r = await t;
+          }
+          catch (OperationCanceledException) { }
+          catch (HttpRequestException) { }
+        }
+        await Task.Delay(250);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        long memAfter = GC.GetTotalMemory(true);
+        int threadsAfter = TryGetThreadCount();
+        DebugLog($"CANCEL_CYCLES_100|threads_before={threadsBefore}|threads_after={threadsAfter}|gc_before_mb={memBefore / (1024.0 * 1024.0):F2}|gc_after_mb={memAfter / (1024.0 * 1024.0):F2}");
+      }
+      finally
+      {
+        await StopLoopbackListenerAsync(listener, port, stopCts, serverLoop);
+        await StopLoopbackListenerAsync(tlsListener, tlsPort, stopCts, tlsLoop);
+      }
     }
   }
 }
