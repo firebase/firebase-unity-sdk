@@ -802,6 +802,9 @@ def main(argv):
   if target_arg_list:
     cmake_setup_args.extend(target_arg_list)
 
+  if is_windows_build():
+    cmake_setup_args.append("-DCMAKE_BUILD_TYPE=Release")
+
   if FLAGS.cmake_extras:
     cmake_setup_args.extend(FLAGS.cmake_extras)
 
