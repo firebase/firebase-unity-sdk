@@ -74,7 +74,17 @@ namespace Firebase.AI
         {
           if (_clientWebSocket.State == WebSocketState.Open)
           {
-            _clientWebSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "LiveSession disposed", CancellationToken.None);
+            try
+            {
+              // Only queues the Close frame. Dispose() below leaves it to the native transport
+              // to send it and to wait briefly for the server's Close (see
+              // FirebaseWebSocket.Dispose).
+              _clientWebSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "LiveSession disposed", CancellationToken.None);
+            }
+            catch (Exception)
+            {
+              // The socket left the Open state in the meantime; Dispose() still releases it.
+            }
           }
           _clientWebSocket.Dispose();
           _sendLock.Dispose();

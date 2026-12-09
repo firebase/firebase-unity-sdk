@@ -297,8 +297,6 @@ namespace Firebase.Storage.Internal {
                 }
                 _storageTask.ThrowIfCanceled();
               }
-              // Only shortens the result, and only if the server sent less than it announced.
-              memoryStream.SetLength(source.Position);
             }
             _storageTask.MarkCompleted();
             return;
@@ -339,6 +337,7 @@ namespace Firebase.Storage.Internal {
             response,
             innerStream,
             GetResponseETag(response),
+            totalBytes,
             ownsStorageTask,
             disarmBetweenReads,
             backoff);
@@ -422,6 +421,8 @@ namespace Firebase.Storage.Internal {
       private CancellationTokenSource _connectionCts;
       private StallWatchdog _connectionWatchdog;
       private readonly string _expectedETag;
+      // Size of the object as the first response announced it, or -1 if it did not.
+      private readonly long _expectedLength;
       private long _bytesReadTotal;
       private bool _reportedInitialProgress;
       private bool _reachedEof;
@@ -432,6 +433,7 @@ namespace Firebase.Storage.Internal {
           HttpResponseMessage initialResponse,
           Stream initialStream,
           string initialETag,
+          long expectedLength,
           bool ownsStorageTask,
           bool disarmBetweenReads,
           RetryBackoff backoff) {
@@ -439,6 +441,7 @@ namespace Firebase.Storage.Internal {
         _currentResponse = initialResponse;
         _currentStream = initialStream;
         _expectedETag = initialETag;
+        _expectedLength = expectedLength;
         _ownsStorageTask = ownsStorageTask;
         _disarmBetweenReads = disarmBetweenReads;
         _backoff = backoff;
@@ -547,6 +550,7 @@ namespace Firebase.Storage.Internal {
                     },
                     activeWatchdog.Token).ConfigureAwait(false);
 
+                ThrowIfEndedShort();
                 if (!_reportedInitialProgress) {
                   _owner._downloadState.BytesTransferred = _bytesReadTotal;
                   _owner._transferStateUpdater.Report();
@@ -581,6 +585,7 @@ namespace Firebase.Storage.Internal {
 
                 string context = $"Download stream at offset {_bytesReadTotal}";
                 _owner._logger?.LogMessage(LogLevel.Warning, $"{context} failed: {failure.Message}");
+                int pauseCount = _owner._storageTask.PauseCount;
                 try {
                   await _backoff.DelayOrThrowAsync(
                       true,
@@ -590,7 +595,8 @@ namespace Firebase.Storage.Internal {
                       _owner._storageTask.GetChunkCancellationToken()).ConfigureAwait(false);
                 } catch (OperationCanceledException) when (
                     !_owner._storageTask.IsCanceled &&
-                    _owner._storageTask.IsPaused) {
+                    (_owner._storageTask.IsPaused ||
+                     _owner._storageTask.PauseCount != pauseCount)) {
                   _backoff.Reset();
                 }
                 continue;
@@ -733,6 +739,7 @@ namespace Firebase.Storage.Internal {
               }
 
               if (read == 0) {
+                ThrowIfEndedShort();
                 if (!_reportedInitialProgress) {
                   _owner._downloadState.BytesTransferred = _bytesReadTotal;
                   _owner._transferStateUpdater.Report();
@@ -785,6 +792,7 @@ namespace Firebase.Storage.Internal {
 
               string context = $"Download stream at offset {_bytesReadTotal}";
               _owner._logger?.LogMessage(LogLevel.Warning, $"{context} failed: {failure.Message}");
+              int pauseCount = _owner._storageTask.PauseCount;
               try {
                 if (cancellationToken.CanBeCanceled) {
                   using (var linkedDelay = CancellationTokenSource.CreateLinkedTokenSource(
@@ -807,7 +815,8 @@ namespace Firebase.Storage.Internal {
               } catch (OperationCanceledException) when (
                   !_owner._storageTask.IsCanceled &&
                   !cancellationToken.IsCancellationRequested &&
-                  _owner._storageTask.IsPaused) {
+                  (_owner._storageTask.IsPaused ||
+                   _owner._storageTask.PauseCount != pauseCount)) {
                 _backoff.Reset();
               }
               continue;
@@ -858,6 +867,17 @@ namespace Firebase.Storage.Internal {
         }
       }
 
+      // Throws when a response ended before the size the server announced for the object was
+      // reached. Not every HTTP stack reports a connection that closed early as an error, so
+      // the clean end is turned into the transport failure it is here: the handlers around the
+      // callers retry it and resume with a Range request.
+      private void ThrowIfEndedShort() {
+        if (_bytesReadTotal < _expectedLength) {
+          throw new IOException(
+              $"The download ended after {_bytesReadTotal} of {_expectedLength} bytes.");
+        }
+      }
+
       private void InstallConnectionWatchdog() {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(
             _owner._storageTask.GetChunkCancellationToken());
@@ -894,8 +914,9 @@ namespace Firebase.Storage.Internal {
         try {
           if (_bytesReadTotal > 0 &&
               response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable) {
-            long? totalBytes = response.Content?.Headers?.ContentRange?.Length;
-            if (totalBytes.HasValue && totalBytes.Value != _bytesReadTotal) {
+            // The size in the 416, or else the size the first response announced.
+            long totalBytes = response.Content?.Headers?.ContentRange?.Length ?? _expectedLength;
+            if (totalBytes >= 0 && totalBytes != _bytesReadTotal) {
               throw ObjectChangedException("size");
             }
             response.Dispose();

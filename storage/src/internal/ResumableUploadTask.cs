@@ -484,7 +484,27 @@ namespace Firebase.Storage.Internal {
               if (StorageHttpClient.IsSuccessOrResumeIncomplete(statusCode)) {
                 responseBody = await StorageHttpClient.ReadResponseContentSafeAsync(response)
                     .ConfigureAwait(false);
+                string uploadStatus =
+                    StorageHttpClient.GetHeaderFirstValue(response, "X-Goog-Upload-Status");
+                string sizeReceived =
+                    StorageHttpClient.GetHeaderFirstValue(response, "X-Goog-Upload-Size-Received");
                 response.Dispose();
+                if (!string.Equals(uploadStatus, "final", StringComparison.OrdinalIgnoreCase)) {
+                  // Accepted, but the object does not exist yet (the server holds fewer bytes
+                  // than were sent, or did not act on the finalize). Counted as a failed attempt:
+                  // the query below finds the committed offset, and the retry budget bounds a
+                  // server that never finalizes.
+                  throw new IOException(
+                      $"The server answered HTTP {statusCode} without finalizing the upload " +
+                      $"(X-Goog-Upload-Status: {uploadStatus ?? "none"}).");
+                }
+                if (long.TryParse(sizeReceived, out long finalSize) && finalSize != totalLength) {
+                  throw new StorageException(
+                      StorageException.ErrorUnknown,
+                      statusCode,
+                      $"The server finalized the upload with {finalSize} bytes; the source has " +
+                      $"{totalLength}.");
+                }
                 return;
               }
               StorageException error = await StorageHttpClient.CreateExceptionAsync(response)
@@ -541,9 +561,10 @@ namespace Firebase.Storage.Internal {
       }
     }
 
-    // Progress of the single-request path, reported as bytes are written to the request. It only
-    // moves forward: after a resync to a lower committed offset the reported value holds until
-    // the upload passes it again.
+    // Progress of the single-request path, reported as bytes leave: handed to the network on
+    // the native transport, written to the request on the managed HTTP stack. It only moves
+    // forward: after a resync to a lower committed offset the reported value holds until the
+    // upload passes it again.
     private void ReportBytesWritten(long bytesWritten) {
       if (bytesWritten > _uploadState.BytesTransferred) {
         _uploadState.BytesTransferred = bytesWritten;
@@ -752,8 +773,10 @@ namespace Firebase.Storage.Internal {
     /// Request body of the single-request path: <c>count</c> bytes of the source starting at
     /// upload offset <c>offset</c>, streamed into the request 256 KB at a time (written straight
     /// from the caller's array for PutBytesAsync) rather than buffered. Like
-    /// <see cref="WatchdogByteArrayContent" /> it writes in slices and notifies the
-    /// <see cref="StallWatchdog" /> after each; it also reports progress after every 256 KB.
+    /// <see cref="WatchdogByteArrayContent" /> it notifies the <see cref="StallWatchdog" /> as
+    /// the body goes out, and it reports progress at the same points: on the native transport
+    /// when the transport reports bytes handed to the network (file and streamed bodies alike),
+    /// on the managed HTTP stack after each slice written (progress after every 256 KB).
     /// </summary>
     private sealed class SourceContent : HttpContent, INativeFileUploadContent {
       private readonly ResumableUploadTask _owner;
@@ -762,6 +785,12 @@ namespace Firebase.Storage.Internal {
       private readonly StallWatchdog _watchdog;
       private readonly CancellationTokenSource _abort;
       private readonly CancellationToken _token;
+      // Set by the first report from the native transport, which arrives before the first write.
+      private volatile bool _transportReportsProgress;
+      // Held to change _readingSource, and to touch the watchdog from a transport report: a
+      // report must not re-arm the watchdog while it is suspended for a read of the source.
+      private readonly object _watchdogLock = new object();
+      private bool _readingSource;
 
       internal SourceContent(
           ResumableUploadTask owner,
@@ -781,8 +810,13 @@ namespace Firebase.Storage.Internal {
       long INativeFileUploadContent.Offset => _offset;
       long INativeFileUploadContent.Length => _count;
 
-      void INativeFileUploadContent.OnNativeBytesSent(long bytesSent) {
-        _watchdog.Touch();
+      void INativeUploadProgress.OnNativeBytesSent(long bytesSent) {
+        _transportReportsProgress = true;
+        lock (_watchdogLock) {
+          if (!_readingSource) {
+            _watchdog.Touch();
+          }
+        }
         _owner.ReportBytesWritten(_offset + bytesSent);
       }
 
@@ -813,10 +847,14 @@ namespace Firebase.Storage.Internal {
               await stream.WriteAsync(piece, pieceStart + written, slice, _token)
                   .ConfigureAwait(false);
               written += slice;
-              _watchdog.Touch();
+              if (!_transportReportsProgress) {
+                _watchdog.Touch();
+              }
             }
             sent += pieceSize;
-            _owner.ReportBytesWritten(_offset + sent);
+            if (!_transportReportsProgress) {
+              _owner.ReportBytesWritten(_offset + sent);
+            }
           }
         } finally {
           _owner._sourceGate.Release();
@@ -827,7 +865,10 @@ namespace Firebase.Storage.Internal {
       // suspended meanwhile, so a slow source is never mistaken for a stalled connection.
       private async Task ReadSourceAsync(byte[] buffer, long sourceOffset, int count) {
         Stream source = _owner._stream;
-        _watchdog.Disarm();
+        lock (_watchdogLock) {
+          _readingSource = true;
+          _watchdog.Disarm();
+        }
         try {
           // Each request starts at its own offset, and the HTTP stack may ask for the body again.
           long position = _owner._streamBaseOffset + sourceOffset;
@@ -858,7 +899,10 @@ namespace Firebase.Storage.Internal {
           }
           throw;
         } finally {
-          _watchdog.Touch();
+          lock (_watchdogLock) {
+            _readingSource = false;
+            _watchdog.Touch();
+          }
         }
       }
 

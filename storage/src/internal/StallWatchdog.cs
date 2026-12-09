@@ -21,6 +21,7 @@ using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Firebase.Internal;
 
 namespace Firebase.Storage.Internal {
   /// <summary>
@@ -119,11 +120,14 @@ namespace Firebase.Storage.Internal {
   }
 
   /// <summary>
-  /// <see cref="HttpContent" /> over a byte array segment that writes in slices and notifies a
-  /// <see cref="StallWatchdog" /> after each slice so slow-but-progressing uploads are not
-  /// mistaken for stalls.
+  /// <see cref="HttpContent" /> over a byte array segment that notifies a
+  /// <see cref="StallWatchdog" /> as the body goes out, so slow-but-progressing uploads are not
+  /// mistaken for stalls. On the managed HTTP stack a completed write means the bytes left, so
+  /// it writes in slices and notifies after each. On the native transport a write only fills the
+  /// transport's buffer, so it notifies when the transport reports bytes handed to the network
+  /// (see <see cref="INativeUploadProgress" />).
   /// </summary>
-  internal sealed class WatchdogByteArrayContent : HttpContent {
+  internal sealed class WatchdogByteArrayContent : HttpContent, INativeUploadProgress {
     // Bytes written between two watchdog touches. Small enough that one slice finishes well
     // inside StallWatchdog.StallTimeout on any usable link (64 KB in 60 s is about 1 KB/s),
     // large enough to keep the number of writes per chunk low.
@@ -134,6 +138,8 @@ namespace Firebase.Storage.Internal {
     private readonly int _count;
     private readonly StallWatchdog _watchdog;
     private readonly CancellationToken _token;
+    // Set by the first report from the native transport, which arrives before the first write.
+    private volatile bool _transportReportsProgress;
 
     internal WatchdogByteArrayContent(byte[] buffer, int offset, int count, StallWatchdog watchdog) {
       _buffer = buffer;
@@ -149,8 +155,15 @@ namespace Firebase.Storage.Internal {
         int slice = Math.Min(SliceSize, _count - written);
         await stream.WriteAsync(_buffer, _offset + written, slice, _token).ConfigureAwait(false);
         written += slice;
-        _watchdog.Touch();
+        if (!_transportReportsProgress) {
+          _watchdog.Touch();
+        }
       }
+    }
+
+    void INativeUploadProgress.OnNativeBytesSent(long bytesSent) {
+      _transportReportsProgress = true;
+      _watchdog.Touch();
     }
 
     protected override bool TryComputeLength(out long length) {

@@ -80,8 +80,16 @@ namespace Firebase.Internal
       }
       if (FirebaseHttpMessageHandler.IsNativeTransportActive)
       {
-        return await FirebaseWebSocket.ConnectAsync(uri, headers, subProtocols, token)
-            .ConfigureAwait(false);
+        try
+        {
+          return await FirebaseWebSocket.ConnectAsync(uri, headers, subProtocols, token)
+              .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (FirebaseHttpMessageHandler.TryLatchManagedFallback(ex))
+        {
+          // Native WebSocket entry point missing in an older native library; fall through to
+          // ClientWebSocket below.
+        }
       }
 
       var socket = new ClientWebSocket();

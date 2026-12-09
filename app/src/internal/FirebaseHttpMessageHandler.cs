@@ -26,8 +26,26 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Firebase.Platform;
 
 namespace Firebase.Internal {
+  /// <summary>
+  /// Optional internal contract implemented by request <see cref="HttpContent" /> that follows
+  /// its own upload. When the native transport sends the request,
+  /// <see cref="FirebaseHttpMessageHandler" /> reports how many body bytes it has handed to the
+  /// network. The managed fallback handler never calls it: there the content has only its own
+  /// writes to go by.
+  /// </summary>
+  internal interface INativeUploadProgress {
+    /// <summary>
+    /// Called with the total number of body bytes handed to the network so far: about four
+    /// times a second while that number grows, and once more when the response headers arrive.
+    /// When the body is streamed from the content, a first call with 0 is made before the
+    /// content is asked for any bytes.
+    /// </summary>
+    void OnNativeBytesSent(long bytesSent);
+  }
+
   /// <summary>
   /// Optional internal contract implemented by file-backed <see cref="HttpContent" /> so
   /// <see cref="FirebaseHttpMessageHandler" /> can stream a local file directly in the native
@@ -35,18 +53,18 @@ namespace Firebase.Internal {
   /// <c>libcurl</c>) without copying through managed memory. When the managed fallback handler is
   /// active, or the native backend rejects the file range, the content serializes normally.
   /// </summary>
-  internal interface INativeFileUploadContent {
+  internal interface INativeFileUploadContent : INativeUploadProgress {
     string FilePath { get; }
     long Offset { get; }
     long Length { get; }
-    void OnNativeBytesSent(long bytesSent);
   }
 
   /// <summary>
   /// Optional internal contract implemented by <see cref="FirebaseHttpMessageHandler" />'s
   /// response stream so buffered download loops (<c>GetFileAsync</c>) can drain chunks across one
   /// async state machine and one cancellation registration without per-chunk <c>Task&lt;int&gt;</c>
-  /// allocations.
+  /// allocations. A pump that ends with an exception, including one thrown by
+  /// <c>onBytesRead</c>, aborts the response.
   /// </summary>
   internal interface INativeReadableStream {
     Task PumpAsync(
@@ -131,7 +149,7 @@ namespace Firebase.Internal {
     private const int FallbackMaxConnectionsPerServer = 16;
     private const int CopyBufferSize = 64 * 1024;
     private const int MaxRedirects = 10;
-    private const int NativeFileProgressPollIntervalMs = 250;
+    private const int NativeUploadProgressPollIntervalMs = 250;
     private const int NativePumpCoalesceTimeoutMs = 50;
 
     // Request headers that are not forwarded when a redirect changes scheme, host or port.
@@ -161,7 +179,8 @@ namespace Firebase.Internal {
     private static Thread _pumpThread;
     private static volatile bool _domainUnloading;
     private static int _domainUnloadHooked;
-    // 0 = unprobed, 1 = native available, -1 = fallback to HttpClientHandler.
+    // 0 = unprobed, 1 = native available, -1 = latched to the managed fallback (HttpClientHandler
+    // and ClientWebSocket) for the rest of the app domain.
     private static int _nativeAvailability;
 
     private HttpClientHandler _fallbackHandler;
@@ -232,10 +251,7 @@ namespace Firebase.Internal {
       }
       cancellationToken.ThrowIfCancellationRequested();
 
-      if (ForceManagedForTesting || !EnsureNativeTransportAvailable()) {
-        return SendViaManagedFallbackAsync(request, cancellationToken);
-      }
-      return SendNativeAsync(request, cancellationToken);
+      return SendFollowingRedirectsAsync(request, cancellationToken);
     }
 
     protected override void Dispose(bool disposing) {
@@ -250,7 +266,9 @@ namespace Firebase.Internal {
       base.Dispose(disposing);
     }
 
-    private Task<HttpResponseMessage> SendViaManagedFallbackAsync(
+    // One request/response exchange on the managed fallback handler, which is configured not to
+    // follow redirects (see CreateFallbackHandler).
+    private async Task<Hop> SendManagedOnceAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken) {
       HttpClientHandler fallback;
@@ -264,7 +282,15 @@ namespace Firebase.Internal {
         fallback = _fallbackHandler;
       }
       var invoker = new HttpMessageInvoker(fallback, disposeHandler: false);
-      return invoker.SendAsync(request, cancellationToken);
+      var hop = new Hop();
+      hop.Response = await invoker.SendAsync(request, cancellationToken).ConfigureAwait(false);
+      if (hop.Response.Headers.TryGetValues("Location", out IEnumerable<string> locations)) {
+        foreach (string location in locations) {
+          hop.Location = location;
+          break;
+        }
+      }
+      return hop;
     }
 
     internal static HttpClientHandler CreateFallbackHandler(int maxConnectionsPerServer) {
@@ -276,6 +302,9 @@ namespace Firebase.Internal {
         // Ignore on runtimes where ServicePointManager is unsupported.
       }
       var handler = new HttpClientHandler();
+      // Redirects are followed by SendFollowingRedirectsAsync, under the same rules as on the
+      // native transport.
+      handler.AllowAutoRedirect = false;
       try {
         handler.MaxConnectionsPerServer = maxConnectionsPerServer;
       } catch (Exception) {
@@ -312,11 +341,38 @@ namespace Firebase.Internal {
         // Probe P/Invoke symbol resolution with a harmless handle=0 poll so we do not arm
         // CompletionQueue.wake_requested before ActiveOperations has registered a request.
         AppUtil.HttpPollResponseHeadersInternal(0);
-        Volatile.Write(ref _nativeAvailability, 1);
-        return true;
+        // Never overwrites a fallback latched meanwhile by a request on another thread.
+        return Interlocked.CompareExchange(ref _nativeAvailability, 1, 0) >= 0;
       } catch (Exception ex) when (IsNativeLibraryUnavailable(ex)) {
-        Volatile.Write(ref _nativeAvailability, -1);
+        LatchManagedFallback(ex);
         return false;
+      }
+    }
+
+    // Switches every later request and WebSocket to managed networking, and says so once.
+    private static void LatchManagedFallback(Exception cause) {
+      if (Interlocked.Exchange(ref _nativeAvailability, -1) != -1) {
+        Log(PlatformLogLevel.Warning,
+            "Firebase: the native HTTP transport is unavailable (" + cause.GetType().Name + ": " +
+            cause.Message + "). Storage, Functions and Firebase AI now use managed .NET " +
+            "networking (HttpClientHandler and ClientWebSocket).");
+      }
+    }
+
+    internal static bool TryLatchManagedFallback(Exception cause) {
+      if (!IsNativeLibraryUnavailable(cause)) {
+        return false;
+      }
+      LatchManagedFallback(cause);
+      return true;
+    }
+
+    // Logging never fails a request: outside a running Unity player (tests, shutdown) the
+    // logger itself can throw.
+    private static void Log(PlatformLogLevel level, string message) {
+      try {
+        FirebaseLogger.LogMessage(level, message);
+      } catch (Exception) {
       }
     }
 
@@ -380,13 +436,22 @@ namespace Firebase.Internal {
 
     private static void EventPumpLoop() {
       Thread selfThread = Thread.CurrentThread;
+      int waitFailures = 0;
       try {
         while (!_domainUnloading) {
           long packed;
           try {
             packed = AppUtil.HttpWaitNextEventInternal(5000);
+            waitFailures = 0;
           } catch (Exception) {
-            break;
+            // The wait itself failed. Pause before the next try (10 ms, doubling up to 640 ms)
+            // so that a call that keeps failing cannot spin this thread; the idle check below
+            // still ends the pump once nothing is live.
+            if (waitFailures < 7) {
+              waitFailures++;
+            }
+            Thread.Sleep(5 << waitFailures);
+            packed = 0;
           }
           if (packed == 0) {
             if (!PruneAndCheckLiveOperations()) {
@@ -406,7 +471,11 @@ namespace Firebase.Internal {
           int kind = (int)(packed & 0xFF);
           if (ActiveOperations.TryGetValue(handle, out OperationSlot slot)) {
             if (slot.TryGetTarget(out INativeEventTarget op)) {
-              op.OnNativeEvent(kind);
+              try {
+                op.OnNativeEvent(kind);
+              } catch (Exception) {
+                // One target failing to take its event must not end the pump for all others.
+              }
             } else {
               ActiveOperations.TryRemove(handle, out _);
             }
@@ -428,28 +497,37 @@ namespace Firebase.Internal {
       }
     }
 
-    // One request/response exchange on the native transport.
-    private struct NativeHop {
+    // One request/response exchange. Response is null when the native transport turned out to
+    // be unavailable before anything was sent.
+    private struct Hop {
       public HttpResponseMessage Response;
-      // Raw value of the first Location response header, or null. Taken from the native header
-      // block so that redirect resolution does not depend on System.Net.Http's typed header
-      // parsing.
+      // Raw value of the first Location response header, or null. On the native transport it is
+      // taken from the native header block so that redirect resolution does not depend on
+      // System.Net.Http's typed header parsing.
       public string Location;
     }
 
-    // The native transport delivers a 3xx as an ordinary response; redirects are followed here.
-    private static async Task<HttpResponseMessage> SendNativeAsync(
+    // Neither the native transport nor the managed fallback handler follows redirects: both
+    // deliver a 3xx as an ordinary response, and it is followed here under one set of rules.
+    private async Task<HttpResponseMessage> SendFollowingRedirectsAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken) {
       int redirects = 0;
       while (true) {
-        NativeHop hop = await SendNativeOnceAsync(request, cancellationToken).ConfigureAwait(false);
+        Hop hop = default(Hop);
+        if (IsNativeTransportActive) {
+          hop = await SendNativeOnceAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        if (hop.Response == null) {
+          hop = await SendManagedOnceAsync(request, cancellationToken).ConfigureAwait(false);
+        }
         HttpRequestMessage next = CreateRedirectRequest(
             request, (int)hop.Response.StatusCode, hop.Location);
         if (next == null) {
           return hop.Response;
         }
-        // Releases the abandoned hop's native operation together with its unread response body.
+        // Releases the abandoned hop's connection or native operation together with its unread
+        // response body.
         hop.Response.Dispose();
         if (++redirects > MaxRedirects) {
           // Reported as an invalid request so that retry loops (Storage) treat it as final:
@@ -501,6 +579,12 @@ namespace Firebase.Internal {
 
       HttpMethod method = request.Method;
       if (!keepMethodAndBody && method != HttpMethod.Get && method != HttpMethod.Head) {
+        if (statusCode != 303 && method != HttpMethod.Post) {
+          // 301 and 302 turn only POST into GET. Any other method would have to be repeated as
+          // it is, so, like a 307 or 308 with a body, the response is returned to the caller.
+          return null;
+        }
+        // 303 turns every method but HEAD into GET.
         method = HttpMethod.Get;
       }
       bool originChanged =
@@ -533,7 +617,7 @@ namespace Firebase.Internal {
       return next;
     }
 
-    private static async Task<NativeHop> SendNativeOnceAsync(
+    private static async Task<Hop> SendNativeOnceAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken) {
       HttpContent requestContent = request.Content;
@@ -547,12 +631,21 @@ namespace Firebase.Internal {
       string proxyUrl = ResolveProxyUrl(request.RequestUri);
       string method = request.Method?.Method ?? "GET";
 
-      long handle = AppUtil.HttpCreateRequestInternal(
-          method,
-          request.RequestUri.AbsoluteUri,
-          packedHeaders,
-          proxyUrl,
-          contentLength);
+      long handle;
+      try {
+        handle = AppUtil.HttpCreateRequestInternal(
+            method,
+            request.RequestUri.AbsoluteUri,
+            packedHeaders,
+            proxyUrl,
+            contentLength);
+      } catch (Exception ex) when (IsNativeLibraryUnavailable(ex)) {
+        // The probe only proved that its own entry point resolves; this one does not (a native
+        // library older than this assembly). Nothing was sent, so the caller sends the request
+        // with the managed handler instead.
+        LatchManagedFallback(ex);
+        return default(Hop);
+      }
 
       var opState = new NativeOperationState(handle);
       // Strongly pin opState across SendNativeOnceAsync so suspended async continuations stay
@@ -564,9 +657,7 @@ namespace Firebase.Internal {
 
       CancellationTokenRegistration sendCancelReg = default;
       Task uploadTask = null;
-      Timer progressMonitorTimer = null;
-      object progressMonitorLock = new object();
-      bool progressMonitorStopped = false;
+      UploadProgressMonitor progressMonitor = null;
       try {
         try {
           EnsureEventPumpStarted();
@@ -579,51 +670,44 @@ namespace Firebase.Internal {
 
           INativeFileUploadContent fileUpload = requestContent as INativeFileUploadContent;
           bool usingNativeFileUpload = false;
-          if (fileUpload != null &&
-              !string.IsNullOrEmpty(fileUpload.FilePath) &&
-              fileUpload.Length > 0 &&
-              fileUpload.Length == contentLength) {
-            usingNativeFileUpload = AppUtil.HttpSetRequestBodyFileInternal(
-                handle, fileUpload.FilePath, fileUpload.Offset, fileUpload.Length) == 1;
+          if (fileUpload != null) {
+            string refused = null;
+            if (string.IsNullOrEmpty(fileUpload.FilePath)) {
+              refused = "the content is not backed by a local file";
+            } else if (fileUpload.Length <= 0 || fileUpload.Length != contentLength) {
+              refused = "the file range is empty or differs from the content length";
+            } else if (AppUtil.HttpSetRequestBodyFileInternal(
+                handle, fileUpload.FilePath, fileUpload.Offset, fileUpload.Length) != 1) {
+              refused = "the native transport could not use the file range";
+            }
+            usingNativeFileUpload = refused == null;
+            Log(PlatformLogLevel.Debug, usingNativeFileUpload
+                ? $"Firebase HTTP: uploading {fileUpload.Length} bytes from offset " +
+                  $"{fileUpload.Offset} of a local file directly in the native transport."
+                : $"Firebase HTTP: streaming a {contentLength}-byte upload through managed " +
+                  $"code: {refused}.");
           }
 
           AppUtil.HttpStartRequestInternal(handle);
 
+          INativeUploadProgress uploadProgress = requestContent as INativeUploadProgress;
           if (usingNativeFileUpload) {
-            // Single reusable Timer (zero per-tick Task.Delay allocations) to poll native
-            // wire-sent bytes for progress reporting and StallWatchdog resets. Serialized
-            // under progressMonitorLock so no late callback can fire after shutdown.
-            long lastReported = 0;
-            progressMonitorTimer = new Timer(_ => {
-              lock (progressMonitorLock) {
-                if (progressMonitorStopped) {
-                  return;
-                }
-                try {
-                  long sent = opState.GetUploadBytesSent();
-                  if (sent > lastReported) {
-                    lastReported = sent;
-                    fileUpload.OnNativeBytesSent(sent);
-                  }
-                } catch (Exception) {
-                  // Never let a progress callback exception escape onto a ThreadPool thread.
-                }
-              }
-            }, null, NativeFileProgressPollIntervalMs, NativeFileProgressPollIntervalMs);
+            progressMonitor = new UploadProgressMonitor(opState, uploadProgress);
           } else if (requestContent != null && contentLength != 0) {
+            if (uploadProgress != null) {
+              // Before the content is asked for any bytes, so it knows that progress is reported
+              // by the transport and not by its own writes.
+              uploadProgress.OnNativeBytesSent(0);
+              progressMonitor = new UploadProgressMonitor(opState, uploadProgress);
+            }
             uploadTask = StreamRequestBodyAsync(opState, requestContent, cancellationToken);
           }
 
           int statusCode = await WaitForResponseHeadersAsync(opState, uploadTask, cancellationToken)
               .ConfigureAwait(false);
 
-          if (progressMonitorTimer != null) {
-            lock (progressMonitorLock) {
-              progressMonitorStopped = true;
-            }
-            progressMonitorTimer.Dispose();
-            progressMonitorTimer = null;
-          }
+          // The body is out, or the server answered before it was: report where it ended.
+          progressMonitor?.Stop(finalSample: true);
 
           // If the upload task is still winding down or faulted after early server error headers,
           // observe its exception asynchronously so UnobservedTaskException is never raised.
@@ -639,20 +723,14 @@ namespace Firebase.Internal {
           cancellationToken.ThrowIfCancellationRequested();
 
           string rawHeaders = AppUtil.HttpGetResponseHeadersInternal(handle);
-          var hop = new NativeHop();
+          var hop = new Hop();
           hop.Response = BuildHttpResponseMessage(
               request, opState, statusCode, rawHeaders, cancellationToken, out hop.Location);
           GC.KeepAlive(opState);
           return hop;
         } catch (Exception ex) {
           sendCancelReg.Dispose();
-          if (progressMonitorTimer != null) {
-            lock (progressMonitorLock) {
-              progressMonitorStopped = true;
-            }
-            progressMonitorTimer.Dispose();
-            progressMonitorTimer = null;
-          }
+          progressMonitor?.Stop(finalSample: false);
           opState.AbortAndRelease();
           if (uploadTask != null) {
             ObserveBackgroundUploadTask(uploadTask);
@@ -874,16 +952,28 @@ namespace Firebase.Internal {
       }
     }
 
+    /// <summary>
+    /// Returns a request header name or value as it is packed for the native transport: a tab
+    /// (the separator of the packed form) becomes a space. Throws the invalid-request exception
+    /// (see <see cref="IsNonRetryableFailure" />) for NUL, CR, LF and every other control
+    /// character. None of them can be sent in a header, removing one would send a different
+    /// header than the caller set, and a NUL would end the packed header block early.
+    /// </summary>
     internal static string SanitizeHeaderToken(string value) {
       if (string.IsNullOrEmpty(value)) {
         return string.Empty;
       }
-      if (value.IndexOf('\r') < 0 && value.IndexOf('\n') < 0 && value.IndexOf('\t') < 0) {
-        return value;
+      bool hasTab = false;
+      foreach (char c in value) {
+        if (c == '\t') {
+          hasTab = true;
+        } else if (c < ' ' || c == '\u007F') {
+          throw CreateInvalidRequestException(
+              "A request header contains the control character U+" +
+              ((int)c).ToString("X4") + ", which cannot be sent.");
+        }
       }
-      return value.Replace("\r", string.Empty)
-                  .Replace("\n", string.Empty)
-                  .Replace("\t", " ");
+      return hasTab ? value.Replace('\t', ' ') : value;
     }
 
     internal static string ResolveProxyUrl(Uri requestUri) {
@@ -1202,6 +1292,73 @@ namespace Firebase.Internal {
       }
     }
 
+    /// <summary>
+    /// Samples how many request body bytes the native transport has handed to the network and
+    /// reports growth to the request content. The timer is one-shot and re-armed only after a
+    /// sample has been delivered, so samples never overlap or queue up behind a slow callback.
+    /// </summary>
+    private sealed class UploadProgressMonitor {
+      private static readonly TimerCallback OnTimer =
+          state => ((UploadProgressMonitor)state).Tick();
+
+      private readonly NativeOperationState _op;
+      private readonly INativeUploadProgress _target;
+      private readonly object _lock = new object();
+      private readonly Timer _timer;
+      private long _lastReported;
+      private bool _stopped;
+
+      public UploadProgressMonitor(NativeOperationState op, INativeUploadProgress target) {
+        _op = op;
+        _target = target;
+        _timer = new Timer(OnTimer, this, Timeout.Infinite, Timeout.Infinite);
+        _timer.Change(NativeUploadProgressPollIntervalMs, Timeout.Infinite);
+      }
+
+      /// <summary>
+      /// Ends sampling, after one last sample if <paramref name="finalSample" /> is set. The
+      /// content is not called again once this returns.
+      /// </summary>
+      public void Stop(bool finalSample) {
+        lock (_lock) {
+          if (_stopped) {
+            return;
+          }
+          _stopped = true;
+          if (finalSample) {
+            SampleLocked();
+          }
+        }
+        _timer.Dispose();
+      }
+
+      private void Tick() {
+        lock (_lock) {
+          if (_stopped) {
+            return;
+          }
+          SampleLocked();
+          try {
+            _timer.Change(NativeUploadProgressPollIntervalMs, Timeout.Infinite);
+          } catch (ObjectDisposedException) {
+          }
+        }
+      }
+
+      private void SampleLocked() {
+        try {
+          long sent = _op.GetUploadBytesSent();
+          if (sent > _lastReported) {
+            _lastReported = sent;
+            _target.OnNativeBytesSent(sent);
+          }
+        } catch (Exception) {
+          // An exception from the content's callback must not escape onto a timer thread or
+          // fail the request.
+        }
+      }
+    }
+
     private sealed class NativeRequestWriteStream : Stream {
       private readonly NativeOperationState _op;
       private readonly CancellationToken _token;
@@ -1428,6 +1585,9 @@ namespace Firebase.Internal {
       private static readonly Task<int> ZeroResultTask = Task.FromResult(0);
       private readonly NativeOperationState _op;
       private int _disposed;
+      // 1 while a ReadAsync or PumpAsync call is in progress. ReadSignal holds one waiter, so
+      // a second read would replace the continuation of a parked one; it is refused instead.
+      private int _reading;
       private bool _eof;
       private Task<int> _lastSyncReadTask;
 
@@ -1486,6 +1646,35 @@ namespace Firebase.Internal {
         if (count == 0 || _eof) {
           return ZeroResultTask;
         }
+        if (Interlocked.CompareExchange(ref _reading, 1, 0) != 0) {
+          throw CreateOverlappingReadException();
+        }
+        bool parked = false;
+        try {
+          return ReadExclusiveAsync(buffer, offset, count, cancellationToken, out parked);
+        } finally {
+          // A read that parked releases the guard itself, when it completes.
+          if (!parked) {
+            Volatile.Write(ref _reading, 0);
+          }
+        }
+      }
+
+      private static InvalidOperationException CreateOverlappingReadException() {
+        return new InvalidOperationException(
+            "A read is already in progress on this response stream; wait for it to complete " +
+            "before starting another.");
+      }
+
+      // The body of ReadAsync, entered by one caller at a time. Sets parked when the returned
+      // task is a read waiting for the event pump.
+      private Task<int> ReadExclusiveAsync(
+          byte[] buffer,
+          int offset,
+          int count,
+          CancellationToken cancellationToken,
+          out bool parked) {
+        parked = false;
 
         // Synchronous fast path: while the native engine is streaming ahead into its 2 MiB buffer,
         // copy straight out of native memory without touching ResettableSignal or allocating a
@@ -1521,6 +1710,7 @@ namespace Firebase.Internal {
           return Task.FromException<int>(CreateReadFailureException(cancellationToken));
         }
 
+        parked = true;
         return ReadSlowPathAsync(buffer, offset, count, waitSignal, cancellationToken);
       }
 
@@ -1579,6 +1769,7 @@ namespace Firebase.Internal {
             reg.Dispose();
           }
           _op.UnpinWaiter();
+          Volatile.Write(ref _reading, 0);
         }
       }
 
@@ -1607,6 +1798,9 @@ namespace Firebase.Internal {
         if (_eof) {
           return Task.CompletedTask;
         }
+        if (Interlocked.CompareExchange(ref _reading, 1, 0) != 0) {
+          throw CreateOverlappingReadException();
+        }
 
         return PumpCoreAsync(buffer, offset, count, onBytesRead, cancellationToken);
       }
@@ -1623,58 +1817,67 @@ namespace Firebase.Internal {
         // zero per-chunk callbacks, and zero managed allocations inside the loop.
         // Awaiting via async Task ensures OperationCanceledException transitions the returned
         // Task to TaskStatus.Canceled rather than TaskStatus.Faulted.
-        await Task.Factory.StartNew(() => {
-          _op.PinWaiter();
-          CancellationTokenRegistration reg = default;
-          bool registered = false;
-          GCHandle pin = default;
-          try {
-            pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
-            IntPtr destPtr = IntPtr.Add(pin.AddrOfPinnedObject(), offset);
-            if (cancellationToken.CanBeCanceled) {
-              try {
-                reg = cancellationToken.Register(
-                    state => ((NativeOperationState)state).AbortAndRelease(), _op);
-                registered = true;
-              } catch (ObjectDisposedException) {
-              }
-            }
-
-            while (true) {
-              if (Volatile.Read(ref _disposed) != 0) {
-                throw new ObjectDisposedException(nameof(NativeResponseStream));
-              }
-              if (cancellationToken.IsCancellationRequested) {
-                _op.AbortAndRelease();
-                throw new OperationCanceledException(cancellationToken);
+        try {
+          await Task.Factory.StartNew(() => {
+            _op.PinWaiter();
+            CancellationTokenRegistration reg = default;
+            bool registered = false;
+            GCHandle pin = default;
+            try {
+              pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+              IntPtr destPtr = IntPtr.Add(pin.AddrOfPinnedObject(), offset);
+              if (cancellationToken.CanBeCanceled) {
+                try {
+                  reg = cancellationToken.Register(
+                      state => ((NativeOperationState)state).AbortAndRelease(), _op);
+                  registered = true;
+                } catch (ObjectDisposedException) {
+                }
               }
 
-              int rc = _op.ReadResponseBodyWait(destPtr, count, NativePumpCoalesceTimeoutMs);
-              if (rc > 0) {
-                onBytesRead(rc);
-                continue;
+              while (true) {
+                if (Volatile.Read(ref _disposed) != 0) {
+                  throw new ObjectDisposedException(nameof(NativeResponseStream));
+                }
+                if (cancellationToken.IsCancellationRequested) {
+                  throw new OperationCanceledException(cancellationToken);
+                }
+
+                int rc = _op.ReadResponseBodyWait(destPtr, count, NativePumpCoalesceTimeoutMs);
+                if (rc > 0) {
+                  onBytesRead(rc);
+                  continue;
+                }
+                if (rc == 0) {
+                  _eof = true;
+                  _op.AbortAndRelease();
+                  return;
+                }
+                if (rc == ReadWouldBlock) {
+                  continue;
+                }
+                throw CreateReadFailureException(cancellationToken);
               }
-              if (rc == 0) {
-                _eof = true;
-                _op.AbortAndRelease();
-                return;
+            } catch (Exception) {
+              // Every exit by exception ends the transfer, a throwing onBytesRead included:
+              // stop the native operation now instead of letting it fill its buffer until the
+              // stream is disposed.
+              _op.AbortAndRelease();
+              throw;
+            } finally {
+              if (pin.IsAllocated) {
+                pin.Free();
               }
-              if (rc == ReadWouldBlock) {
-                continue;
+              if (registered) {
+                reg.Dispose();
               }
-              throw CreateReadFailureException(cancellationToken);
+              _op.UnpinWaiter();
             }
-          } finally {
-            if (pin.IsAllocated) {
-              pin.Free();
-            }
-            if (registered) {
-              reg.Dispose();
-            }
-            _op.UnpinWaiter();
-          }
-        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)
-            .ConfigureAwait(false);
+          }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)
+              .ConfigureAwait(false);
+        } finally {
+          Volatile.Write(ref _reading, 0);
+        }
       }
 
       private Exception CreateReadFailureException(CancellationToken cancellationToken) {

@@ -16,6 +16,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Net.Http;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -72,6 +73,9 @@ namespace Firebase.Internal {
     private int _waiterPinCount;
     private int _sending;
     private int _receiving;
+    // Number of CloseAsync calls reading for the end of the closing handshake. A ReceiveAsync
+    // signals when it finishes only while there is one, so that it can take over reading.
+    private int _closeWaiters;
 
     // What this side has done or observed. State is derived from these, as ClientWebSocket
     // derives it from the frames it has sent and delivered.
@@ -123,9 +127,18 @@ namespace Firebase.Internal {
         proxyLookup.Port = -1;
       }
 
+      string packedHeaders;
+      try {
+        packedHeaders = PackHeaders(headers);
+      } catch (HttpRequestException invalid) {
+        // A header that cannot be sent, reported as HttpHelpers.ConnectWebSocketAsync reports a
+        // URI it refuses.
+        throw new WebSocketException(WebSocketError.Faulted, invalid.Message, invalid);
+      }
+
       var socket = new FirebaseWebSocket(AppUtil.WebSocketCreateInternal(
           uri.AbsoluteUri,
-          PackHeaders(headers),
+          packedHeaders,
           subProtocols == null ? string.Empty : string.Join(",", subProtocols),
           FirebaseHttpMessageHandler.ResolveProxyUrl(proxyLookup.Uri)));
       try {
@@ -154,9 +167,9 @@ namespace Firebase.Internal {
         if (_closeSent) {
           return WebSocketState.CloseSent;
         }
-        // A close frame from the peer shows only once a receive has delivered it; a transport
-        // failure shows at once.
-        return GetNativeState() == NativeStateAborted ? WebSocketState.Aborted : WebSocketState.Open;
+        // A close frame from the peer and a transport failure both show only once a receive has
+        // reported them: until then the messages that arrived before them can still be read.
+        return WebSocketState.Open;
       }
     }
 
@@ -239,9 +252,13 @@ namespace Firebase.Internal {
         }
       } finally {
         UnpinWaiter();
-        Volatile.Write(ref _receiving, 0);
-        // A CloseAsync that waited behind this receive takes over reading.
-        _receiveSignal.Signal();
+        // Releasing the guard is a full fence before _closeWaiters is read, and CloseAsync
+        // counts itself in before it tries to take the guard: a CloseAsync that waited behind
+        // this receive either takes over reading on its own or is signaled here.
+        Interlocked.Exchange(ref _receiving, 0);
+        if (Volatile.Read(ref _closeWaiters) != 0) {
+          _receiveSignal.Signal();
+        }
       }
     }
 
@@ -254,12 +271,16 @@ namespace Firebase.Internal {
       cancellationToken.ThrowIfCancellationRequested();
       SendClose(closeStatus, statusDescription);
 
+      Interlocked.Increment(ref _closeWaiters);
       PinWaiter();
       try {
-        // Like ClientWebSocket, read and discard until the peer's close arrives. If a ReceiveAsync
-        // is outstanding it delivers the close to its caller instead.
+        // Like ClientWebSocket, read and discard until the closing handshake is complete. Once
+        // this side has asked to close, the transport reports the socket closed only when the
+        // peer's Close has arrived, this side's Close has gone out and the connection has
+        // ended, whichever side closed first. An outstanding ReceiveAsync gets the peer's close
+        // before this loop does.
         byte[] discard = null;
-        while (!_closeReceived) {
+        while (true) {
           Task dataAvailable = _receiveSignal.PrepareWait();
           if (Interlocked.CompareExchange(ref _receiving, 1, 0) == 0) {
             long result;
@@ -269,7 +290,10 @@ namespace Firebase.Internal {
             } finally {
               Volatile.Write(ref _receiving, 0);
             }
-            if (result >= 0 || result == ReceiveClosed) {
+            if (result == ReceiveClosed) {
+              return;
+            }
+            if (result >= 0) {
               continue;
             }
             if (result != ReceiveNothingBuffered) {
@@ -285,6 +309,7 @@ namespace Firebase.Internal {
         }
       } finally {
         UnpinWaiter();
+        Interlocked.Decrement(ref _closeWaiters);
       }
     }
 
@@ -302,12 +327,16 @@ namespace Firebase.Internal {
     public override void Abort() {
       // Aborting a socket whose closing handshake completed leaves it Closed.
       _aborted = true;
+      // Cancel, then destroy: the connection is dropped at once, without a closing handshake.
       Release(cancel: true);
     }
 
     public override void Dispose() {
       _disposed = true;
-      // No cancel: a close this side already queued is left to the transport to deliver.
+      // Destroy without cancel. The transport still sends the whole messages that are queued
+      // and then a Close (the one this side asked for, or one of its own with status 1001 if
+      // it asked for none), waits up to 2 s for the peer's Close and drops the connection.
+      // Nothing more can be received through this object.
       Release(cancel: false);
     }
 
@@ -476,10 +505,13 @@ namespace Firebase.Internal {
       }
     }
 
-    // For a failure result from the transport: the socket is unusable from here on.
+    // For a failure result from the transport. With abort the socket is released at once. A
+    // failed send passes false: releasing is left to the receive side, which can still read
+    // the messages that arrived before the failure.
     private Exception CreateFailureException(
         WebSocketError error,
-        CancellationToken cancellationToken) {
+        CancellationToken cancellationToken,
+        bool abort = true) {
       string message;
       int errorClass;
       lock (_handleLock) {
@@ -492,7 +524,9 @@ namespace Firebase.Internal {
         message = AppUtil.WebSocketGetErrorInternal(_handle);
         errorClass = AppUtil.WebSocketGetErrorClassInternal(_handle);
       }
-      Abort();
+      if (abort) {
+        Abort();
+      }
       Exception transportException = FirebaseHttpMessageHandler.CreateTransportException(
           errorClass,
           string.IsNullOrEmpty(message) ? "The WebSocket connection failed." : message,
@@ -503,11 +537,10 @@ namespace Firebase.Internal {
     private Exception CreateSendFailureException(CancellationToken cancellationToken) {
       int nativeState = GetNativeState();
       if (nativeState == NativeStateOpen) {
-        // The connection is intact: the transport refused this message only, which it does when
-        // a message grows past its size limit.
+        // The connection is intact and the transport rejected this call only, which it does
+        // for arguments it cannot use. The size of a sent message is not limited.
         return new WebSocketException(
-            WebSocketError.Faulted,
-            "The WebSocket transport refused the message; it is larger than the transport allows.");
+            WebSocketError.Faulted, "The WebSocket transport rejected the message as invalid.");
       }
       if (nativeState != NativeStateAborted) {
         // Closing or closed cleanly (the peer's close may not have been received here yet).
@@ -515,7 +548,7 @@ namespace Firebase.Internal {
             WebSocketError.InvalidState, "The WebSocket is closing or closed; cannot send.");
       }
       return CreateFailureException(
-          WebSocketError.ConnectionClosedPrematurely, cancellationToken);
+          WebSocketError.ConnectionClosedPrematurely, cancellationToken, abort: false);
     }
 
     private static string PackHeaders(IEnumerable<KeyValuePair<string, string>> headers) {

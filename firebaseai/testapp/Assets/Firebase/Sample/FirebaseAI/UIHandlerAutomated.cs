@@ -2638,6 +2638,8 @@ namespace Firebase.Sample.FirebaseAI
 
       var sseAck1 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       var sseAck2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      bool sseAck1InTime = false;
+      bool sseAck2InTime = false;
       var cancelSocketClosed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
       Task serverLoop = Task.Run(async () =>
@@ -2715,9 +2717,13 @@ namespace Firebase.Sample.FirebaseAI
                     await ns.FlushAsync().ConfigureAwait(false);
                   }
                   await SendSseChunkAsync("data: {\"seq\":1}\n\n").ConfigureAwait(false);
-                  await Task.WhenAny(sseAck1.Task, Task.Delay(5000, serverStopCts.Token)).ConfigureAwait(false);
+                  sseAck1InTime =
+                      await Task.WhenAny(sseAck1.Task, Task.Delay(5000, serverStopCts.Token)).ConfigureAwait(false)
+                      == sseAck1.Task;
                   await SendSseChunkAsync("data: {\"seq\":2}\n\n").ConfigureAwait(false);
-                  await Task.WhenAny(sseAck2.Task, Task.Delay(5000, serverStopCts.Token)).ConfigureAwait(false);
+                  sseAck2InTime =
+                      await Task.WhenAny(sseAck2.Task, Task.Delay(5000, serverStopCts.Token)).ConfigureAwait(false)
+                      == sseAck2.Task;
                   await SendSseChunkAsync("data: {\"seq\":3}\n\n").ConfigureAwait(false);
                   byte[] end = Encoding.UTF8.GetBytes("0\r\n\r\n");
                   await ns.WriteAsync(end, 0, end.Length).ConfigureAwait(false);
@@ -2847,6 +2853,10 @@ namespace Firebase.Sample.FirebaseAI
           string l3 = await reader.ReadLineAsync();
           long lastChunkMs = sseSw.ElapsedMilliseconds;
           AssertEq("SSE incremental chunk 3", l3, "data: {\"seq\":3}");
+          Assert("SSE chunk 1 must arrive before server releases chunk 2 (no whole-body buffering)",
+              sseAck1InTime);
+          Assert("SSE chunk 2 must arrive before server releases chunk 3 (no whole-body buffering)",
+              sseAck2InTime);
           DebugLog($"SSE_INCREMENTAL|chunks=3|first_to_last_ms={lastChunkMs - firstChunkMs}");
         }
 
@@ -3075,6 +3085,10 @@ namespace Firebase.Sample.FirebaseAI
                   observed303HeadMethod = req.Method;
                   rawResp = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n";
                 }
+                else if (req.Target == "/delete-301")
+                {
+                  rawResp = "HTTP/1.1 301 Moved Permanently\r\nLocation: /never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                }
                 else if (req.Target == "/body-307")
                 {
                   rawResp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -3184,6 +3198,15 @@ namespace Firebase.Sample.FirebaseAI
         {
           AssertEq("303 HEAD status", (int)resp.StatusCode, 200);
           AssertEq("303 HEAD kept as HEAD", observed303HeadMethod, "HEAD");
+        }
+
+        // 3b. 301 on DELETE must NOT be rewritten to GET: return the 301 to the caller without
+        //     requesting the Location.
+        using (var req = new HttpRequestMessage(HttpMethod.Delete, baseA + "/delete-301"))
+        using (var resp = await client.SendAsync(req))
+        {
+          AssertEq("301 DELETE status", (int)resp.StatusCode, 301);
+          AssertEq("301 DELETE must not request Location", neverTargetRequests, 0);
         }
 
         // 4. 307 with a body cannot be replayed: the 307 response is returned to the caller and the
@@ -4479,9 +4502,13 @@ namespace Firebase.Sample.FirebaseAI
           {
             int n = await stream.ReadAsync(rbuf, 0, rbuf.Length);
             if (n <= 0) break;
-            for (int i = 0; i < n; i += 4093)
+            for (int i = 0; i < n; i++)
             {
-              AssertEq($"4 MiB download byte {total + i}", rbuf[i], expectedDownload[total + i]);
+              if (rbuf[i] != expectedDownload[total + i])
+              {
+                AssertEq($"4 MiB download byte {total + i}", rbuf[i], expectedDownload[total + i]);
+                break;
+              }
             }
             total += n;
             reads++;
@@ -4517,18 +4544,22 @@ namespace Firebase.Sample.FirebaseAI
         GC.WaitForPendingFinalizers();
         long memBefore = GC.GetTotalMemory(true);
         int threadsBefore = TryGetThreadCount();
+        int completedCycles = 0;
         for (int i = 0; i < 100; i++)
         {
           using var cts = new CancellationTokenSource();
           using var req = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/hang-cancel");
           Task<HttpResponseMessage> t = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
           cts.Cancel();
+          Task finished = await Task.WhenAny(t, Task.Delay(5000));
+          Assert($"Cancel cycle {i} did not settle within 5s", finished == t);
           try
           {
             using var r = await t;
           }
           catch (OperationCanceledException) { }
           catch (HttpRequestException) { }
+          completedCycles++;
         }
         await Task.Delay(250);
         GC.Collect();
@@ -4536,6 +4567,15 @@ namespace Firebase.Sample.FirebaseAI
         long memAfter = GC.GetTotalMemory(true);
         int threadsAfter = TryGetThreadCount();
         DebugLog($"CANCEL_CYCLES_100|threads_before={threadsBefore}|threads_after={threadsAfter}|gc_before_mb={memBefore / (1024.0 * 1024.0):F2}|gc_after_mb={memAfter / (1024.0 * 1024.0):F2}");
+        AssertEq("100 cancel cycles completed", completedCycles, 100);
+        if (threadsBefore > 0 && threadsAfter > 0)
+        {
+          Assert($"100 cancel cycles leaked threads: before={threadsBefore} after={threadsAfter}",
+              threadsAfter - threadsBefore <= 10);
+        }
+        long memDelta = memAfter - memBefore;
+        Assert($"100 cancel cycles leaked managed memory: delta={memDelta} bytes",
+            memDelta < 32L * 1024 * 1024);
       }
       finally
       {
