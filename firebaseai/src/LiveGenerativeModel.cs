@@ -115,8 +115,7 @@ namespace Firebase.AI
 
     // Create the initial WebSocket with the appropriate headers.
     // Note: Gemini Live uses bidirectional WebSockets. HttpHelpers.ConnectWebSocketAsync opens them
-    // on the same native transport as REST and SSE calls (FirebaseHttpMessageHandler), or with
-    // ClientWebSocket when the native transport is not available.
+    // on the same native transport as REST and SSE calls (FirebaseHttpMessageHandler).
     private async Task<WebSocket> CreateClientWebSocketAsync(CancellationToken cancellationToken)
     {
       string endpoint = GetURL();

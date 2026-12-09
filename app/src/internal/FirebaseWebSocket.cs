@@ -136,11 +136,17 @@ namespace Firebase.Internal {
         throw new WebSocketException(WebSocketError.Faulted, invalid.Message, invalid);
       }
 
-      var socket = new FirebaseWebSocket(AppUtil.WebSocketCreateInternal(
-          uri.AbsoluteUri,
-          packedHeaders,
-          subProtocols == null ? string.Empty : string.Join(",", subProtocols),
-          FirebaseHttpMessageHandler.ResolveProxyUrl(proxyLookup.Uri)));
+      long handle;
+      try {
+        handle = AppUtil.WebSocketCreateInternal(
+            uri.AbsoluteUri,
+            packedHeaders,
+            subProtocols == null ? string.Empty : string.Join(",", subProtocols),
+            FirebaseHttpMessageHandler.ResolveProxyUrl(proxyLookup.Uri));
+      } catch (Exception ex) when (FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(ex)) {
+        throw FirebaseHttpMessageHandler.CreateNativeTransportUnavailableException(ex);
+      }
+      var socket = new FirebaseWebSocket(handle);
       try {
         await socket.OpenAsync(cancellationToken).ConfigureAwait(false);
         return socket;

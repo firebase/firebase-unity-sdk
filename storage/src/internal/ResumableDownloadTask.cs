@@ -606,7 +606,7 @@ namespace Firebase.Storage.Internal {
               }
             }
 
-            // Managed fallback stream: use the standard ReadAsync loop.
+            // Generic stream (e.g. injected test HttpMessageHandler): use the standard ReadAsync loop.
             while (true) {
               int read = await ReadAsync(buffer, 0, buffer.Length, default, allowReconnect: true)
                   .ConfigureAwait(false);

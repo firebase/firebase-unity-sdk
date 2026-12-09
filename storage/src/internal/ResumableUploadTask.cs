@@ -562,9 +562,9 @@ namespace Firebase.Storage.Internal {
     }
 
     // Progress of the single-request path, reported as bytes leave: handed to the network on
-    // the native transport, written to the request on the managed HTTP stack. It only moves
-    // forward: after a resync to a lower committed offset the reported value holds until the
-    // upload passes it again.
+    // the native transport, or written to the request when using a custom test handler. It only
+    // moves forward: after a resync to a lower committed offset the reported value holds until
+    // the upload passes it again.
     private void ReportBytesWritten(long bytesWritten) {
       if (bytesWritten > _uploadState.BytesTransferred) {
         _uploadState.BytesTransferred = bytesWritten;
@@ -776,7 +776,8 @@ namespace Firebase.Storage.Internal {
     /// <see cref="WatchdogByteArrayContent" /> it notifies the <see cref="StallWatchdog" /> as
     /// the body goes out, and it reports progress at the same points: on the native transport
     /// when the transport reports bytes handed to the network (file and streamed bodies alike),
-    /// on the managed HTTP stack after each slice written (progress after every 256 KB).
+    /// or after each slice written when using a non-native test handler (progress after every
+    /// 256 KB).
     /// </summary>
     private sealed class SourceContent : HttpContent, INativeFileUploadContent {
       private readonly ResumableUploadTask _owner;

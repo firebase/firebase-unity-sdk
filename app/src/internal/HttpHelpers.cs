@@ -61,9 +61,8 @@ namespace Firebase.Internal
 
     /// <summary>
     /// Connects a <see cref="WebSocket" /> to <paramref name="uri" /> with the given request
-    /// headers and subprotocols (either may be null). Uses the native transport
-    /// (<see cref="FirebaseWebSocket" />) when it is active, and <see cref="ClientWebSocket" />
-    /// otherwise.
+    /// headers and subprotocols (either may be null) using the shared native transport
+    /// (<see cref="FirebaseWebSocket" />). Fails closed if the native library is unavailable.
     /// </summary>
     internal static async Task<WebSocket> ConnectWebSocketAsync(
         Uri uri,
@@ -73,50 +72,13 @@ namespace Firebase.Internal
     {
       if (uri != null && uri.IsAbsoluteUri && !string.IsNullOrEmpty(uri.UserInfo))
       {
-        // Same rule as FirebaseHttpMessageHandler applies to request URLs, on either path.
+        // Same rule as FirebaseHttpMessageHandler applies to request URLs.
         HttpRequestException invalid = FirebaseHttpMessageHandler.CreateInvalidRequestException(
             "A WebSocket URI with user information ('user:password@') is not supported.");
         throw new WebSocketException(WebSocketError.Faulted, invalid.Message, invalid);
       }
-      if (FirebaseHttpMessageHandler.IsNativeTransportActive)
-      {
-        try
-        {
-          return await FirebaseWebSocket.ConnectAsync(uri, headers, subProtocols, token)
-              .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (FirebaseHttpMessageHandler.TryLatchManagedFallback(ex))
-        {
-          // Native WebSocket entry point missing in an older native library; fall through to
-          // ClientWebSocket below.
-        }
-      }
-
-      var socket = new ClientWebSocket();
-      try
-      {
-        if (headers != null)
-        {
-          foreach (KeyValuePair<string, string> header in headers)
-          {
-            socket.Options.SetRequestHeader(header.Key, header.Value);
-          }
-        }
-        if (subProtocols != null)
-        {
-          foreach (string subProtocol in subProtocols)
-          {
-            socket.Options.AddSubProtocol(subProtocol);
-          }
-        }
-        await socket.ConnectAsync(uri, token).ConfigureAwait(false);
-        return socket;
-      }
-      catch (Exception)
-      {
-        socket.Dispose();
-        throw;
-      }
+      return await FirebaseWebSocket.ConnectAsync(uri, headers, subProtocols, token)
+          .ConfigureAwait(false);
     }
 
     internal static async Task SetRequestHeaders(HttpRequestMessage request, FirebaseApp firebaseApp, string authPrefix = "Firebase", bool limitedUseAppCheckTokens = false)

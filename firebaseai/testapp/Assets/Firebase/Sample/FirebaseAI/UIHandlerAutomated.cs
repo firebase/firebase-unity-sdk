@@ -229,15 +229,14 @@ namespace Firebase.Sample.FirebaseAI
         InternalTestUrlContextMixedValidity,
         InternalTestUsageMetadataWithCaching,
         InternalTestRealtimeInputConfigSerialization,
-        InternalTestNativeHttpFallbackClassification,
+        InternalTestNativeHttpErrorClassification,
         InternalTestNativeHttpLoopbackStreamingAndCancellation,
         InternalTestNativeHttpRedirectsAndMethods,
         InternalTestNativeHttpErrorMapping,
-        InternalTestNativeHttpForceManaged,
         InternalTestNativeHttpLargeStreamingAndStress,
         InternalTestNativeWebSocketEchoAndFraming,
         InternalTestNativeWebSocketCloseAndErrors,
-        InternalTestNativeWebSocketConcurrentAndManaged,
+        InternalTestNativeWebSocketConcurrent,
       };
 
       // Create the set of tests, combining the above lists.
@@ -260,8 +259,8 @@ namespace Firebase.Sample.FirebaseAI
 #if !FIREBASE_RUNNING_FROM_CI
       // Not run on CI, like the other tests that depend on preview models.
       tests.Add(() => RetryTestWithExponentialBackoff(
-          nameof(TestLiveSessionNativeAndManaged), TestLiveSessionNativeAndManaged));
-      testNames.Add(nameof(TestLiveSessionNativeAndManaged));
+          nameof(TestLiveSessionNative), TestLiveSessionNative));
+      testNames.Add(nameof(TestLiveSessionNative));
 #endif
 
       // The HTTP probes are measurements, not tests: they run instead of the list above, and only
@@ -2371,18 +2370,15 @@ namespace Firebase.Sample.FirebaseAI
       Assert("Expected OperationCanceledException on template mid-stream cancellation", canceled);
     }
 
-    // Verifies managed fallback detection unwraps SWIG's 2-level nested TypeInitializationException
-    // (AppUtilPINVOKE -> SWIGExceptionHelper -> DllNotFoundException) as well as BadImageFormatException,
-    // confirms the native transport is active on this platform, and validates which failures are
-    // classified as non-retryable.
-    Task InternalTestNativeHttpFallbackClassification()
+    // Verifies native library unavailability detection unwraps SWIG's 2-level nested
+    // TypeInitializationException (AppUtilPINVOKE -> SWIGExceptionHelper -> DllNotFoundException)
+    // as well as EntryPointNotFoundException and BadImageFormatException into a fail-closed
+    // InitializationException, and validates which transport failures are classified as non-retryable.
+    Task InternalTestNativeHttpErrorClassification()
     {
-      bool nativeActive = FirebaseHttpMessageHandler.IsNativeTransportActive;
-      DebugLog($"NATIVE_HTTP_ACTIVE={nativeActive}");
-      Assert("Expected native HTTP transport to be active (not managed fallback)", nativeActive);
-
+      var missingDll = new DllNotFoundException("missing");
       Assert("Direct DllNotFoundException",
-          FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(new DllNotFoundException("missing")));
+          FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(missingDll));
       Assert("Direct EntryPointNotFoundException",
           FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(new EntryPointNotFoundException("missing")));
       Assert("Direct BadImageFormatException",
@@ -2408,15 +2404,19 @@ namespace Firebase.Sample.FirebaseAI
       Assert("2-level BadImageFormatException",
           FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(nestedBadImage));
 
-      Assert("Unrelated InvalidOperationException must not trigger fallback",
+      var initEx = FirebaseHttpMessageHandler.CreateNativeTransportUnavailableException(swigNested);
+      AssertEq("Fail-closed InitResult", initEx.InitResult, InitResult.FailedMissingDependency);
+      Assert("Fail-closed exception preserves inner cause", ReferenceEquals(initEx.InnerException, swigNested));
+
+      Assert("Unrelated InvalidOperationException must not match native library unavailable",
           !FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(new InvalidOperationException("bug")));
       var unrelatedNested = new TypeInitializationException(
           "SomeType", new InvalidOperationException("unrelated"));
-      Assert("TypeInitializationException wrapping unrelated error must not trigger fallback",
+      Assert("TypeInitializationException wrapping unrelated error must not match",
           !FirebaseHttpMessageHandler.IsNativeLibraryUnavailable(unrelatedNested));
 
       // Only the two failure types the native transport reports as final are non-retryable. A
-      // plain AuthenticationException (managed path, or TLS failing mid-transfer) stays retryable.
+      // plain AuthenticationException (e.g. TLS failing mid-transfer) stays retryable.
       var certEx = new FirebaseHttpCertificateException("bad cert");
       var invalidEx = new FirebaseHttpInvalidRequestException("bad header");
       var plainAuthEx = new System.Security.Authentication.AuthenticationException("handshake");
@@ -2812,11 +2812,14 @@ namespace Firebase.Sample.FirebaseAI
 #endif
         }
 
-        // 1b. JSON POST 200, 400 error body, and 204 No Content.
+        // 1b. JSON POST 200, 400 error body, and 204 No Content (also confirms native response content).
         using (var resp = await client.PostAsync(
             baseUrl + "/json-200", new StringContent("{\"hi\":1}", Encoding.UTF8, "application/json")))
         {
           AssertEq("JSON POST 200 status", (int)resp.StatusCode, 200);
+          Assert("Response content must come from native FirebaseHttpMessageHandler",
+              resp.Content != null &&
+              resp.Content.GetType().DeclaringType == typeof(FirebaseHttpMessageHandler));
           AssertEq("JSON POST 200 body", await resp.Content.ReadAsStringAsync(), "{\"ok\":true}");
         }
         using (var resp = await client.PostAsync(
@@ -3506,76 +3509,6 @@ namespace Firebase.Sample.FirebaseAI
       }
     }
 
-    // FirebaseHttpMessageHandler.ForceManagedForTesting routes the same loopback GET through the
-    // managed HttpClientHandler fallback, and the native transport is back once it is cleared.
-    async Task InternalTestNativeHttpForceManaged()
-    {
-      const string markerValue = "loopback-marker-7f3a";
-      var listener = new TcpListener(IPAddress.Loopback, 0);
-      listener.Start();
-      int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-      using var stopCts = new CancellationTokenSource();
-
-      Task serverLoop = RunLoopbackServer(listener, stopCts.Token, async (req, c, ns) =>
-      {
-        byte[] resp = Encoding.UTF8.GetBytes(
-            "HTTP/1.1 200 OK\r\nX-Loopback-Marker: " + markerValue +
-            "\r\nContent-Length: 6\r\nConnection: close\r\n\r\nmarker");
-        await ns.WriteAsync(resp, 0, resp.Length).ConfigureAwait(false);
-      });
-
-      // The native path returns content of a type nested in the handler; the managed path does not.
-      bool IsNativeResponse(HttpResponseMessage response)
-      {
-        return response.Content != null &&
-            response.Content.GetType().DeclaringType == typeof(FirebaseHttpMessageHandler);
-      }
-
-      try
-      {
-        string url = $"http://127.0.0.1:{port}/marker";
-        using var client = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(10));
-
-        Assert("Native transport must be active before forcing managed",
-            FirebaseHttpMessageHandler.IsNativeTransportActive);
-        using (var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
-        {
-          AssertEq("Native GET status", (int)resp.StatusCode, 200);
-          Assert("GET must use the native path before forcing managed", IsNativeResponse(resp));
-        }
-
-        FirebaseHttpMessageHandler.ForceManagedForTesting = true;
-        try
-        {
-          Assert("IsNativeTransportActive must be false while managed is forced",
-              !FirebaseHttpMessageHandler.IsNativeTransportActive);
-          using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
-          AssertEq("Forced-managed GET status", (int)resp.StatusCode, 200);
-          AssertEq("Forced-managed GET marker header",
-              resp.Headers.TryGetValues("X-Loopback-Marker", out var markers) ? string.Join(",", markers) : null,
-              markerValue);
-          AssertEq("Forced-managed GET body", await resp.Content.ReadAsStringAsync(), "marker");
-          Assert("GET must use the managed path while forced", !IsNativeResponse(resp));
-        }
-        finally
-        {
-          FirebaseHttpMessageHandler.ForceManagedForTesting = false;
-        }
-
-        Assert("Native transport must be active again after the flag is cleared",
-            FirebaseHttpMessageHandler.IsNativeTransportActive);
-        using (var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead))
-        {
-          AssertEq("Native GET status after clearing the flag", (int)resp.StatusCode, 200);
-          Assert("GET must use the native path after clearing the flag", IsNativeResponse(resp));
-        }
-      }
-      finally
-      {
-        await StopLoopbackListenerAsync(listener, port, stopCts, serverLoop);
-      }
-    }
-
     // ---------------------------------------------------------------- WebSocket loopback
     // Server side of RFC 6455 for the loopback tests of FirebaseWebSocket: opening handshake,
     // frame reading (client frames are masked) and frame writing (server frames are not).
@@ -3869,8 +3802,6 @@ namespace Firebase.Sample.FirebaseAI
 
       try
       {
-        Assert("Native transport must be active for the WebSocket tests",
-            FirebaseHttpMessageHandler.IsNativeTransportActive);
         using var testCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         CancellationToken ct = testCts.Token;
         var headers = new Dictionary<string, string> { { "X-Loopback-Test", "ws-header-value" } };
@@ -4101,9 +4032,8 @@ namespace Firebase.Sample.FirebaseAI
       }
     }
 
-    // Eight native WebSockets open at once, and the same echo through ClientWebSocket when
-    // FirebaseHttpMessageHandler.ForceManagedForTesting is set.
-    async Task InternalTestNativeWebSocketConcurrentAndManaged()
+    // Eight native WebSockets open at once, each exchanging its own echo payload and closing cleanly.
+    async Task InternalTestNativeWebSocketConcurrent()
     {
       var listener = new TcpListener(IPAddress.Loopback, 0);
       listener.Start();
@@ -4118,7 +4048,7 @@ namespace Firebase.Sample.FirebaseAI
         CancellationToken ct = testCts.Token;
         var echoUri = new Uri($"ws://127.0.0.1:{port}/echo");
 
-        // 1. Eight sockets at once, each with its own payload.
+        // Eight sockets at once, each with its own payload.
         const int socketCount = 8;
         WebSocket[] sockets = await Task.WhenAll(Enumerable.Range(0, socketCount).Select(
             _ => Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(echoUri, null, null, ct)));
@@ -4145,30 +4075,6 @@ namespace Firebase.Sample.FirebaseAI
         {
           foreach (WebSocket socket in sockets) socket.Dispose();
         }
-
-        // 2. The same echo on the managed path.
-        FirebaseHttpMessageHandler.ForceManagedForTesting = true;
-        try
-        {
-          var headers = new Dictionary<string, string> { { "X-Loopback-Test", "managed-header-value" } };
-          using WebSocket socket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(echoUri, headers, null, ct);
-          Assert("Forced-managed socket must be a ClientWebSocket", socket is ClientWebSocket);
-          AssertEq("Forced-managed request header reached the server", seen.TestHeader, "managed-header-value");
-          await SendWebSocketTextAsync(socket, "managed-text", ct);
-          ReceivedWebSocketMessage text = await ReceiveWholeMessageAsync(socket, 4096, ct);
-          AssertEq("Forced-managed text echo type", text.Type, WebSocketMessageType.Text);
-          AssertEq("Forced-managed text echo", text.Text, "managed-text");
-          byte[] binary = { 9, 8, 7, 250 };
-          await socket.SendAsync(new ArraySegment<byte>(binary), WebSocketMessageType.Binary, true, ct);
-          ReceivedWebSocketMessage binaryEcho = await ReceiveWholeMessageAsync(socket, 4096, ct);
-          Assert("Forced-managed binary echo", binaryEcho.Data.SequenceEqual(binary));
-          await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "managed-done", ct);
-          AssertEq("Forced-managed state after close", socket.State, WebSocketState.Closed);
-        }
-        finally
-        {
-          FirebaseHttpMessageHandler.ForceManagedForTesting = false;
-        }
       }
       finally
       {
@@ -4181,42 +4087,25 @@ namespace Firebase.Sample.FirebaseAI
     private const string LiveTestModelName = "gemini-3.1-flash-live-preview";
 
     // One Live turn against the real backend (connect, send a text turn, receive at least one
-    // response, close), first on the native WebSocket transport and then on ClientWebSocket.
-    async Task TestLiveSessionNativeAndManaged()
+    // response, close) on the native WebSocket transport.
+    async Task TestLiveSessionNative()
     {
-      async Task RunTurnAsync(string transport)
+      LiveGenerativeModel model = GetFirebaseAI(Backend.GoogleAI).GetLiveModel(
+          LiveTestModelName,
+          liveGenerationConfig: new LiveGenerationConfig(
+              responseModalities: new[] { ResponseModality.Audio }));
+      using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+      using LiveSession session = await model.ConnectAsync(cancellationToken: cts.Token);
+      await session.SendAsync(
+          ModelContent.Text("Say the word hello."), turnComplete: true, cancellationToken: cts.Token);
+      int responses = 0;
+      await foreach (LiveSessionResponse response in session.ReceiveAsync(cts.Token))
       {
-        LiveGenerativeModel model = GetFirebaseAI(Backend.GoogleAI).GetLiveModel(
-            LiveTestModelName,
-            liveGenerationConfig: new LiveGenerationConfig(
-                responseModalities: new[] { ResponseModality.Audio }));
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        using LiveSession session = await model.ConnectAsync(cancellationToken: cts.Token);
-        await session.SendAsync(
-            ModelContent.Text("Say the word hello."), turnComplete: true, cancellationToken: cts.Token);
-        int responses = 0;
-        await foreach (LiveSessionResponse response in session.ReceiveAsync(cts.Token))
-        {
-          responses++;
-        }
-        DebugLog($"LIVE_SESSION|transport={transport}|responses={responses}");
-        Assert($"Live session ({transport}) must deliver at least one response", responses >= 1);
-        await session.CloseAsync(cts.Token);
+        responses++;
       }
-
-      Assert("Native transport must be active for the Live session test",
-          FirebaseHttpMessageHandler.IsNativeTransportActive);
-      await RunTurnAsync("native");
-
-      FirebaseHttpMessageHandler.ForceManagedForTesting = true;
-      try
-      {
-        await RunTurnAsync("managed");
-      }
-      finally
-      {
-        FirebaseHttpMessageHandler.ForceManagedForTesting = false;
-      }
+      DebugLog($"LIVE_SESSION|transport=native|responses={responses}");
+      Assert("Live session (native) must deliver at least one response", responses >= 1);
+      await session.CloseAsync(cts.Token);
     }
 
     // ---------------------------------------------------------------- HTTP probes
@@ -4330,9 +4219,7 @@ namespace Firebase.Sample.FirebaseAI
         return await managedClient.GetStringAsync(traceUrl);
       });
 
-      // Labelled by what actually carries the request, in case the native library is missing.
-      string nativeName = FirebaseHttpMessageHandler.IsNativeTransportActive ? "native" : "native-unavailable";
-      await ProbeClientAsync(nativeName, async () =>
+      await ProbeClientAsync("native", async () =>
       {
         using var nativeClient = Firebase.Internal.HttpHelpers.CreateHttpClient(TimeSpan.FromSeconds(30));
         return await nativeClient.GetStringAsync(traceUrl);

@@ -122,10 +122,10 @@ namespace Firebase.Storage.Internal {
   /// <summary>
   /// <see cref="HttpContent" /> over a byte array segment that notifies a
   /// <see cref="StallWatchdog" /> as the body goes out, so slow-but-progressing uploads are not
-  /// mistaken for stalls. On the managed HTTP stack a completed write means the bytes left, so
-  /// it writes in slices and notifies after each. On the native transport a write only fills the
-  /// transport's buffer, so it notifies when the transport reports bytes handed to the network
-  /// (see <see cref="INativeUploadProgress" />).
+  /// mistaken for stalls. On the native transport a write only fills the transport's buffer, so
+  /// it notifies when the transport reports bytes handed to the network
+  /// (see <see cref="INativeUploadProgress" />); on a non-native test handler it notifies after
+  /// each slice written.
   /// </summary>
   internal sealed class WatchdogByteArrayContent : HttpContent, INativeUploadProgress {
     // Bytes written between two watchdog touches. Small enough that one slice finishes well

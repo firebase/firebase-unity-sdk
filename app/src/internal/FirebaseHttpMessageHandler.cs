@@ -31,10 +31,9 @@ using Firebase.Platform;
 namespace Firebase.Internal {
   /// <summary>
   /// Optional internal contract implemented by request <see cref="HttpContent" /> that follows
-  /// its own upload. When the native transport sends the request,
-  /// <see cref="FirebaseHttpMessageHandler" /> reports how many body bytes it has handed to the
-  /// network. The managed fallback handler never calls it: there the content has only its own
-  /// writes to go by.
+  /// its own upload. <see cref="FirebaseHttpMessageHandler" /> reports how many body bytes it has
+  /// handed to the network (a non-native test handler does not call it, so the content relies on
+  /// its own writes there).
   /// </summary>
   internal interface INativeUploadProgress {
     /// <summary>
@@ -50,8 +49,8 @@ namespace Firebase.Internal {
   /// Optional internal contract implemented by file-backed <see cref="HttpContent" /> so
   /// <see cref="FirebaseHttpMessageHandler" /> can stream a local file directly in the native
   /// transport (<c>NSURLSession uploadTaskWithRequest:fromFile:</c> on Apple, native file reads on
-  /// <c>libcurl</c>) without copying through managed memory. When the managed fallback handler is
-  /// active, or the native backend rejects the file range, the content serializes normally.
+  /// <c>libcurl</c>) without copying through managed memory. If the native backend rejects the
+  /// file range, the content streams through the native request pipe instead.
   /// </summary>
   internal interface INativeFileUploadContent : INativeUploadProgress {
     string FilePath { get; }
@@ -146,7 +145,6 @@ namespace Firebase.Internal {
     // Rejected before any network I/O: bad header, method, URL scheme, content length, proxy URL.
     private const int ErrorClassInvalidRequest = 6;
 
-    private const int FallbackMaxConnectionsPerServer = 16;
     private const int CopyBufferSize = 64 * 1024;
     private const int MaxRedirects = 10;
     private const int NativeUploadProgressPollIntervalMs = 250;
@@ -179,25 +177,11 @@ namespace Firebase.Internal {
     private static Thread _pumpThread;
     private static volatile bool _domainUnloading;
     private static int _domainUnloadHooked;
-    // 0 = unprobed, 1 = native available, -1 = latched to the managed fallback (HttpClientHandler
-    // and ClientWebSocket) for the rest of the app domain.
-    private static int _nativeAvailability;
 
-    private HttpClientHandler _fallbackHandler;
-    private readonly object _fallbackLock = new object();
     private int _disposed;
 
     internal FirebaseHttpMessageHandler() {
     }
-
-    /// <summary>
-    /// Test hook. When true, sends use the managed <see cref="HttpClientHandler" /> fallback even
-    /// if the native library is present.
-    /// </summary>
-    internal static volatile bool ForceManagedForTesting;
-
-    internal static bool IsNativeTransportActive =>
-        !ForceManagedForTesting && EnsureNativeTransportAvailable();
 
     /// <summary>
     /// Returns true if <paramref name="ex" /> is or wraps a failure reported by the native
@@ -255,62 +239,8 @@ namespace Firebase.Internal {
     }
 
     protected override void Dispose(bool disposing) {
-      if (Interlocked.Exchange(ref _disposed, 1) == 0 && disposing) {
-        HttpClientHandler fallback;
-        lock (_fallbackLock) {
-          fallback = _fallbackHandler;
-          _fallbackHandler = null;
-        }
-        fallback?.Dispose();
-      }
+      Interlocked.Exchange(ref _disposed, 1);
       base.Dispose(disposing);
-    }
-
-    // One request/response exchange on the managed fallback handler, which is configured not to
-    // follow redirects (see CreateFallbackHandler).
-    private async Task<Hop> SendManagedOnceAsync(
-        HttpRequestMessage request,
-        CancellationToken cancellationToken) {
-      HttpClientHandler fallback;
-      lock (_fallbackLock) {
-        if (_disposed != 0) {
-          throw new ObjectDisposedException(nameof(FirebaseHttpMessageHandler));
-        }
-        if (_fallbackHandler == null) {
-          _fallbackHandler = CreateFallbackHandler(FallbackMaxConnectionsPerServer);
-        }
-        fallback = _fallbackHandler;
-      }
-      var invoker = new HttpMessageInvoker(fallback, disposeHandler: false);
-      var hop = new Hop();
-      hop.Response = await invoker.SendAsync(request, cancellationToken).ConfigureAwait(false);
-      if (hop.Response.Headers.TryGetValues("Location", out IEnumerable<string> locations)) {
-        foreach (string location in locations) {
-          hop.Location = location;
-          break;
-        }
-      }
-      return hop;
-    }
-
-    internal static HttpClientHandler CreateFallbackHandler(int maxConnectionsPerServer) {
-      try {
-        if (ServicePointManager.DefaultConnectionLimit < maxConnectionsPerServer) {
-          ServicePointManager.DefaultConnectionLimit = maxConnectionsPerServer;
-        }
-      } catch (Exception) {
-        // Ignore on runtimes where ServicePointManager is unsupported.
-      }
-      var handler = new HttpClientHandler();
-      // Redirects are followed by SendFollowingRedirectsAsync, under the same rules as on the
-      // native transport.
-      handler.AllowAutoRedirect = false;
-      try {
-        handler.MaxConnectionsPerServer = maxConnectionsPerServer;
-      } catch (Exception) {
-        // MonoWebRequestHandler throws NotImplementedException; ServicePointManager covers it.
-      }
-      return handler;
     }
 
     internal static bool IsNativeLibraryUnavailable(Exception ex) {
@@ -332,39 +262,23 @@ namespace Firebase.Internal {
       return false;
     }
 
-    private static bool EnsureNativeTransportAvailable() {
-      int state = Volatile.Read(ref _nativeAvailability);
-      if (state != 0) {
-        return state > 0;
-      }
+    // Fail closed when the native library or one of its HTTP/WebSocket entry points cannot be
+    // loaded rather than silently degrading to managed .NET networking.
+    internal static InitializationException CreateNativeTransportUnavailableException(
+        Exception cause) {
+      string details = string.Empty;
       try {
-        // Probe P/Invoke symbol resolution with a harmless handle=0 poll so we do not arm
-        // CompletionQueue.wake_requested before ActiveOperations has registered a request.
-        AppUtil.HttpPollResponseHeadersInternal(0);
-        // Never overwrites a fallback latched meanwhile by a request on another thread.
-        return Interlocked.CompareExchange(ref _nativeAvailability, 1, 0) >= 0;
-      } catch (Exception ex) when (IsNativeLibraryUnavailable(ex)) {
-        LatchManagedFallback(ex);
-        return false;
+        details = "\n" + ErrorMessages.DllNotFoundExceptionErrorMessage;
+      } catch (Exception) {
+        // ErrorMessages queries UnityEngine.Application.platform, which throws on background
+        // threads or outside a running Unity player.
       }
-    }
-
-    // Switches every later request and WebSocket to managed networking, and says so once.
-    private static void LatchManagedFallback(Exception cause) {
-      if (Interlocked.Exchange(ref _nativeAvailability, -1) != -1) {
-        Log(PlatformLogLevel.Warning,
-            "Firebase: the native HTTP transport is unavailable (" + cause.GetType().Name + ": " +
-            cause.Message + "). Storage, Functions and Firebase AI now use managed .NET " +
-            "networking (HttpClientHandler and ClientWebSocket).");
-      }
-    }
-
-    internal static bool TryLatchManagedFallback(Exception cause) {
-      if (!IsNativeLibraryUnavailable(cause)) {
-        return false;
-      }
-      LatchManagedFallback(cause);
-      return true;
+      return new InitializationException(
+          InitResult.FailedMissingDependency,
+          "Firebase's native HTTP/WebSocket transport could not be loaded (" +
+          cause.GetType().Name + ": " + cause.Message + "). " +
+          "Ensure the FirebaseCppApp native library matches Firebase.App.dll." + details,
+          cause);
     }
 
     // Logging never fails a request: outside a running Unity player (tests, shutdown) the
@@ -497,30 +411,23 @@ namespace Firebase.Internal {
       }
     }
 
-    // One request/response exchange. Response is null when the native transport turned out to
-    // be unavailable before anything was sent.
+    // One request/response exchange on the native transport.
     private struct Hop {
       public HttpResponseMessage Response;
-      // Raw value of the first Location response header, or null. On the native transport it is
-      // taken from the native header block so that redirect resolution does not depend on
-      // System.Net.Http's typed header parsing.
+      // Raw value of the first Location response header, or null, taken from the native header
+      // block so that redirect resolution does not depend on System.Net.Http's typed header
+      // parsing.
       public string Location;
     }
 
-    // Neither the native transport nor the managed fallback handler follows redirects: both
-    // deliver a 3xx as an ordinary response, and it is followed here under one set of rules.
+    // The native transport never follows redirects: every backend delivers 3xx as an ordinary
+    // response, and redirects are followed here under one set of security rules.
     private async Task<HttpResponseMessage> SendFollowingRedirectsAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken) {
       int redirects = 0;
       while (true) {
-        Hop hop = default(Hop);
-        if (IsNativeTransportActive) {
-          hop = await SendNativeOnceAsync(request, cancellationToken).ConfigureAwait(false);
-        }
-        if (hop.Response == null) {
-          hop = await SendManagedOnceAsync(request, cancellationToken).ConfigureAwait(false);
-        }
+        Hop hop = await SendNativeOnceAsync(request, cancellationToken).ConfigureAwait(false);
         HttpRequestMessage next = CreateRedirectRequest(
             request, (int)hop.Response.StatusCode, hop.Location);
         if (next == null) {
@@ -640,11 +547,7 @@ namespace Firebase.Internal {
             proxyUrl,
             contentLength);
       } catch (Exception ex) when (IsNativeLibraryUnavailable(ex)) {
-        // The probe only proved that its own entry point resolves; this one does not (a native
-        // library older than this assembly). Nothing was sent, so the caller sends the request
-        // with the managed handler instead.
-        LatchManagedFallback(ex);
-        return default(Hop);
+        throw CreateNativeTransportUnavailableException(ex);
       }
 
       var opState = new NativeOperationState(handle);
