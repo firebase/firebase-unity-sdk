@@ -47,8 +47,12 @@ namespace Firebase.Storage.Internal {
       }
       try {
         // Uri.LocalPath is already unescaped; do not unescape again or literal '%' sequences
-        // in filenames will be corrupted.
-        return new Uri(filePath).LocalPath;
+        // in filenames will be corrupted. A local file has no query or fragment, so a '?' or
+        // '#' that was not escaped belongs to the file name: Uri splits the path there, and
+        // the rest is put back.
+        var uri = new Uri(filePath);
+        return uri.LocalPath +
+            Uri.UnescapeDataString(uri.Query) + Uri.UnescapeDataString(uri.Fragment);
       } catch (UriFormatException) {
         return filePath.Substring("file://".Length);
       }

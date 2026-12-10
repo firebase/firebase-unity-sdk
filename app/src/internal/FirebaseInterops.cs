@@ -15,8 +15,8 @@
  */
 
 using System;
+using System.Collections.Generic;
 using System.Net.Http;
-using System.Net.WebSockets;
 using System.Reflection;
 using System.Threading.Tasks;
 
@@ -469,19 +469,19 @@ namespace Firebase.Internal
       }
     }
 
-    // Adds the other Firebase tokens to the WebSocket, as available.
-    internal static async Task AddFirebaseTokensAsync(ClientWebSocket socket, FirebaseApp firebaseApp, string authTokenPrefix = "Firebase", bool limitedUseAppCheckTokens = false)
+    // Adds the other Firebase tokens to the request headers of a WebSocket, as available.
+    internal static async Task AddFirebaseTokensAsync(IDictionary<string, string> headers, FirebaseApp firebaseApp, string authTokenPrefix = "Firebase", bool limitedUseAppCheckTokens = false)
     {
       string appCheckToken = await GetAppCheckTokenAsync(firebaseApp, limitedUseAppCheckTokens);
       if (!string.IsNullOrEmpty(appCheckToken))
       {
-        socket.Options.SetRequestHeader(appCheckHeader, appCheckToken);
+        headers[appCheckHeader] = appCheckToken;
       }
 
       string authToken = await GetAuthTokenAsync(firebaseApp);
       if (!string.IsNullOrEmpty(authToken))
       {
-        socket.Options.SetRequestHeader(authHeader, $"{authTokenPrefix} {authToken}");
+        headers[authHeader] = $"{authTokenPrefix} {authToken}";
       }
     }
   }

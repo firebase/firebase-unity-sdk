@@ -216,6 +216,10 @@ if(NOT EXISTS ${FIREBASE_CPP_SDK_DIR})
   ${FIREBASE_CPP_SDK_DIR}. See the readme.md for more information")
 endif()
 
+# FirebaseCppApp always links the C++ SDK's native HTTP transport. The C++ SDK
+# only builds it for Android, with its libcurl and BoringSSL, on request.
+set(FIREBASE_ANDROID_HTTP_CURL ON)
+
 # Add the Firebase libraries to the target using the function from the SDK.
 add_subdirectory(${FIREBASE_CPP_SDK_DIR} bin/ EXCLUDE_FROM_ALL)
 
@@ -334,7 +338,7 @@ endif()
 
 if(FIREBASE_UNI_LIBRARY)
   if(FIREBASE_IOS_BUILD)
-    ios_pack(firebase_lib_uni libFirebaseCppApp DEPS "firebase_app" "firebase_app_swig")
+    ios_pack(firebase_lib_uni libFirebaseCppApp DEPS "firebase_app" "firebase_http_transport" "firebase_app_swig")
   else()
     build_uni(
       "${TARGET_LINK_LIB_NAMES}"

@@ -306,6 +306,13 @@ def get_android_args():
   # android default to build release.
   result_args.append("-DCMAKE_BUILD_TYPE=release")
   result_args.append("-DANDROID_STL=c++_shared")
+  # Match Firebase's minSdkVersion 24 so 32-bit ABIs (armeabi-v7a, x86) do not
+  # default to NDK API 16, which lacks getauxval() required by BoringSSL.
+  if not any(
+      arg.startswith(("-DANDROID_PLATFORM=", "-DANDROID_NATIVE_API_LEVEL="))
+      for arg in (FLAGS.cmake_extras or [])
+  ):
+    result_args.append("-DANDROID_PLATFORM=android-24")
   return result_args
 
 def make_android_multi_arch_build(cmake_args, merge_script):

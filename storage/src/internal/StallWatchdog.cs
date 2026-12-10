@@ -15,11 +15,13 @@
  */
 
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Firebase.Internal;
 
 namespace Firebase.Storage.Internal {
   /// <summary>
@@ -38,6 +40,10 @@ namespace Firebase.Storage.Internal {
     private readonly CancellationToken _linkedToken;
     private readonly CancellationTokenSource _cts;
     private readonly TimeSpan _timeout;
+    private readonly long _touchThrottleTicks;
+    private readonly object _timerLock = new object();
+    private bool _armed;
+    private long _lastTouchTicks;
 
     internal StallWatchdog(
         CancellationToken linkedToken,
@@ -45,8 +51,14 @@ namespace Firebase.Storage.Internal {
         bool startArmed = true) {
       _linkedToken = linkedToken;
       _timeout = timeout ?? StallTimeout;
+      // Re-arming CancellationTokenSource.CancelAfter on every chunk thrashes Mono/IL2CPP's
+      // global timer queue. Throttle to at most once per second (or 25% of shorter test timeouts).
+      double throttleSeconds = Math.Min(1.0, Math.Max(0.0, _timeout.TotalSeconds * 0.25));
+      _touchThrottleTicks = (long)(throttleSeconds * Stopwatch.Frequency);
       _cts = CancellationTokenSource.CreateLinkedTokenSource(linkedToken);
       if (startArmed) {
+        _armed = true;
+        _lastTouchTicks = Stopwatch.GetTimestamp();
         _cts.CancelAfter(_timeout);
       }
     }
@@ -58,9 +70,17 @@ namespace Firebase.Storage.Internal {
 
     /// <summary>Resets the idle timer; call whenever bytes are sent or received.</summary>
     internal void Touch() {
-      try {
-        _cts.CancelAfter(_timeout);
-      } catch (ObjectDisposedException) {
+      lock (_timerLock) {
+        long now = Stopwatch.GetTimestamp();
+        if (_armed && _touchThrottleTicks > 0 && (now - _lastTouchTicks) < _touchThrottleTicks) {
+          return;
+        }
+        _armed = true;
+        _lastTouchTicks = now;
+        try {
+          _cts.CancelAfter(_timeout);
+        } catch (ObjectDisposedException) {
+        }
       }
     }
 
@@ -69,9 +89,15 @@ namespace Firebase.Storage.Internal {
     /// is never mistaken for a stalled socket.
     /// </summary>
     internal void Disarm() {
-      try {
-        _cts.CancelAfter(Timeout.InfiniteTimeSpan);
-      } catch (ObjectDisposedException) {
+      lock (_timerLock) {
+        if (!_armed) {
+          return;
+        }
+        _armed = false;
+        try {
+          _cts.CancelAfter(Timeout.InfiniteTimeSpan);
+        } catch (ObjectDisposedException) {
+        }
       }
     }
 
@@ -94,11 +120,14 @@ namespace Firebase.Storage.Internal {
   }
 
   /// <summary>
-  /// <see cref="HttpContent" /> over a byte array segment that writes in slices and notifies a
-  /// <see cref="StallWatchdog" /> after each slice so slow-but-progressing uploads are not
-  /// mistaken for stalls.
+  /// <see cref="HttpContent" /> over a byte array segment that notifies a
+  /// <see cref="StallWatchdog" /> as the body goes out, so slow-but-progressing uploads are not
+  /// mistaken for stalls. On the native transport a write only fills the transport's buffer, so
+  /// it notifies when the transport reports bytes handed to the network
+  /// (see <see cref="INativeUploadProgress" />); on a non-native test handler it notifies after
+  /// each slice written.
   /// </summary>
-  internal sealed class WatchdogByteArrayContent : HttpContent {
+  internal sealed class WatchdogByteArrayContent : HttpContent, INativeUploadProgress {
     // Bytes written between two watchdog touches. Small enough that one slice finishes well
     // inside StallWatchdog.StallTimeout on any usable link (64 KB in 60 s is about 1 KB/s),
     // large enough to keep the number of writes per chunk low.
@@ -109,6 +138,8 @@ namespace Firebase.Storage.Internal {
     private readonly int _count;
     private readonly StallWatchdog _watchdog;
     private readonly CancellationToken _token;
+    // Set by the first report from the native transport, which arrives before the first write.
+    private volatile bool _transportReportsProgress;
 
     internal WatchdogByteArrayContent(byte[] buffer, int offset, int count, StallWatchdog watchdog) {
       _buffer = buffer;
@@ -124,8 +155,15 @@ namespace Firebase.Storage.Internal {
         int slice = Math.Min(SliceSize, _count - written);
         await stream.WriteAsync(_buffer, _offset + written, slice, _token).ConfigureAwait(false);
         written += slice;
-        _watchdog.Touch();
+        if (!_transportReportsProgress) {
+          _watchdog.Touch();
+        }
       }
+    }
+
+    void INativeUploadProgress.OnNativeBytesSent(long bytesSent) {
+      _transportReportsProgress = true;
+      _watchdog.Touch();
     }
 
     protected override bool TryComputeLength(out long length) {

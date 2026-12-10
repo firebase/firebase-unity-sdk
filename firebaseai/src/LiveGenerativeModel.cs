@@ -113,30 +113,32 @@ namespace Firebase.AI
       }
     }
 
-    // Create the initial ClientWebSocket with the appropriate headers.
-    private async Task<ClientWebSocket> CreateClientWebSocketAsync(CancellationToken cancellationToken)
+    // Create the initial WebSocket with the appropriate headers.
+    // Note: Gemini Live uses bidirectional WebSockets. HttpHelpers.ConnectWebSocketAsync opens them
+    // on the same native transport as REST and SSE calls (FirebaseHttpMessageHandler).
+    private async Task<WebSocket> CreateClientWebSocketAsync(CancellationToken cancellationToken)
     {
-      ClientWebSocket clientWebSocket = new();
-
       string endpoint = GetURL();
 
       // Set initial headers
+      Dictionary<string, string> headers = new();
       string version = Firebase.Internal.FirebaseInterops.GetVersionInfoSdkVersion();
-      clientWebSocket.Options.SetRequestHeader("x-goog-api-client", $"gl-csharp/8.0 fire/{version}");
+      headers["x-goog-api-client"] = $"gl-csharp/8.0 fire/{version}";
       if (Firebase.Internal.FirebaseInterops.GetIsDataCollectionDefaultEnabled(_firebaseApp))
       {
-        clientWebSocket.Options.SetRequestHeader("X-Firebase-AppId", _firebaseApp.Options.AppId);
-        clientWebSocket.Options.SetRequestHeader("X-Firebase-AppVersion", Firebase.Internal.FirebaseInterops.GetApplicationVersion());
+        headers["X-Firebase-AppId"] = _firebaseApp.Options.AppId;
+        headers["X-Firebase-AppVersion"] = Firebase.Internal.FirebaseInterops.GetApplicationVersion();
       }
       // Add additional Firebase tokens to the header.
-      await Firebase.Internal.FirebaseInterops.AddFirebaseTokensAsync(clientWebSocket, _firebaseApp, limitedUseAppCheckTokens: _useLimitedUseAppCheckTokens);
+      await Firebase.Internal.FirebaseInterops.AddFirebaseTokensAsync(headers, _firebaseApp, limitedUseAppCheckTokens: _useLimitedUseAppCheckTokens);
 
       // Add a timeout to the initial connection, using the RequestOptions.
       using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
       TimeSpan connectionTimeout = _requestOptions?.Timeout ?? RequestOptions.DefaultTimeout;
       connectionCts.CancelAfter(connectionTimeout);
 
-      await clientWebSocket.ConnectAsync(new Uri(endpoint), connectionCts.Token);
+      WebSocket clientWebSocket = await Firebase.Internal.HttpHelpers.ConnectWebSocketAsync(
+          new Uri(endpoint), headers, null, connectionCts.Token);
 
       if (clientWebSocket.State != WebSocketState.Open)
       {
@@ -146,9 +148,9 @@ namespace Firebase.AI
       return clientWebSocket;
     }
 
-    // Given an initialized ClientWebSocket, handles the initial setup message.
+    // Given an initialized WebSocket, handles the initial setup message.
     private async Task SendSetupMessageAsync(
-        ClientWebSocket clientWebSocket,
+        WebSocket clientWebSocket,
         SessionResumptionConfig sessionResumption,
         CancellationToken cancellationToken)
     {
@@ -213,10 +215,10 @@ namespace Firebase.AI
         SessionResumptionConfig sessionResumption = null,
         CancellationToken cancellationToken = default)
     {
-      async Task<ClientWebSocket> getClientWebSocket(
+      async Task<WebSocket> getClientWebSocket(
           SessionResumptionConfig innerSessionResumption, CancellationToken innerCancellationToken)
       {
-        ClientWebSocket clientWebSocket = await CreateClientWebSocketAsync(innerCancellationToken);
+        WebSocket clientWebSocket = await CreateClientWebSocketAsync(innerCancellationToken);
 
         await SendSetupMessageAsync(clientWebSocket, innerSessionResumption, innerCancellationToken);
 

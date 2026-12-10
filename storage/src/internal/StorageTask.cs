@@ -49,6 +49,8 @@ namespace Firebase.Storage.Internal {
     private CancellationTokenSource _chunkCts;
     private TaskCompletionSource<bool> _pauseGate;
     private InternalState _state = InternalState.Queued;
+    // Number of times Pause() has taken effect; see PauseCount.
+    private int _pauseCount;
     private bool _explicitCancel;
     private bool _disposed;
 
@@ -111,12 +113,17 @@ namespace Firebase.Storage.Internal {
     /// the <paramref name="backoff" /> and returns false, or throws the failure (with its real
     /// HTTP status and body) once the budget is spent;</item>
     /// <item>an attempt severed by <see cref="Pause" /> parks at the pause gate until
-    /// <see cref="Resume" />, resets the budget and returns false;</item>
+    /// <see cref="Resume" /> (which may already have been called), resets the budget and returns
+    /// false;</item>
     /// <item>cancellation of the transfer or of <paramref name="callerToken" /> always wins and is
     /// raised as <see cref="OperationCanceledException" />.</item>
     /// </list>
-    /// Returns true when <paramref name="attempt" /> completed. Anything else it throws (a fatal
-    /// <see cref="StorageException" />, a local I/O error) propagates unchanged.
+    /// Returns true when <paramref name="attempt" /> completed. A fatal
+    /// <see cref="StorageException" /> propagates unchanged. Any other failure of the attempt is
+    /// final as well (the peer certificate did not verify, the request was refused before it was
+    /// sent) and is thrown as a <see cref="StorageException" /> that carries it as
+    /// <see cref="Exception.InnerException" />. An attempt performs no local I/O: errors of the
+    /// caller's stream or file are raised outside it and reach the caller as they are.
     /// </summary>
     internal async Task<bool> RunAttemptAsync(
         Func<StallWatchdog, Task> attempt,
@@ -129,6 +136,7 @@ namespace Firebase.Storage.Internal {
 
       Exception error;
       bool transportFailure;
+      int pauseCount = PauseCount;
       CancellationTokenSource attemptCts =
           CancellationTokenSource.CreateLinkedTokenSource(GetChunkCancellationToken(), callerToken);
       var watchdog = new StallWatchdog(attemptCts.Token);
@@ -140,9 +148,10 @@ namespace Firebase.Storage.Internal {
         transportFailure = false;
         logger?.LogMessage(LogLevel.Warning, $"{context}: HTTP {ex.HttpResultCode}.");
       } catch (Exception ex) when (StorageHttpClient.IsTransportException(ex)) {
-        // Cancellation wins over retry; after that, a request cut short by Pause() is not a failure.
+        // Cancellation wins over retry; after that, a request cut short by Pause() is not a
+        // failure, whether or not Resume() has been called since.
         ThrowIfCanceled(callerToken);
-        if (IsPaused) {
+        if (IsPaused || PauseCount != pauseCount) {
           await WaitIfPausedAsync(Slot, callerToken).ConfigureAwait(false);
           backoff.Reset();
           return false;
@@ -154,20 +163,27 @@ namespace Firebase.Storage.Internal {
             : ex;
         transportFailure = true;
         logger?.LogMessage(LogLevel.Warning, $"{context} failed: {error.Message}");
+      } catch (Exception ex) when (!(ex is StorageException)) {
+        // Not a failure that another attempt could get past. Cancellation still wins; otherwise
+        // the request fails for good, as a StorageException like every other failed request.
+        ThrowIfCanceled(callerToken);
+        throw new StorageException(StorageException.ErrorUnknown, 0, ex.Message, ex);
       } finally {
         watchdog.Dispose();
         attemptCts.Dispose();
       }
 
       // Wait before the next attempt. Pause() cuts the wait short (the next attempt then parks at
-      // the gate) and resets the budget, matching a pause during the attempt itself.
+      // the gate, unless Resume() got there first) and resets the budget, matching a pause during
+      // the attempt itself.
+      pauseCount = PauseCount;
       try {
         await backoff.DelayOrThrowAsync(
             transportFailure, error, logger, context, GetChunkCancellationToken())
             .ConfigureAwait(false);
       } catch (OperationCanceledException) when (!_masterToken.IsCancellationRequested &&
                                                  !callerToken.IsCancellationRequested &&
-                                                 IsPaused) {
+                                                 (IsPaused || PauseCount != pauseCount)) {
         backoff.Reset();
       }
       return false;
@@ -175,9 +191,11 @@ namespace Firebase.Storage.Internal {
 
     /// <summary>
     /// Runs the body of a transfer and maps its outcome onto this task's terminal state: a
-    /// cancellation marks the task cancelled (as does any failure observed after cancellation,
-    /// which is re-raised as <see cref="OperationCanceledException" />) and anything else marks
-    /// it faulted. <paramref name="onCanceled" /> runs when the caller (token or controller)
+    /// cancellation of this task marks it cancelled (as does any failure observed after
+    /// cancellation, which is re-raised as <see cref="OperationCanceledException" />) and
+    /// anything else marks it faulted, including an <see cref="OperationCanceledException" />
+    /// that did not come from this task's own cancellation (the caller's stream, for example).
+    /// <paramref name="onCanceled" /> runs when the caller (token or controller)
     /// cancelled the transfer, but not when it was aborted by disposing the
     /// <see cref="FirebaseStorage" /> or <see cref="FirebaseApp" />. <paramref name="cleanupAsync" />
     /// (progress flush, temporary files) runs on every path before the task is disposed.
@@ -188,7 +206,7 @@ namespace Firebase.Storage.Internal {
         Func<Task> cleanupAsync) {
       try {
         return await body().ConfigureAwait(false);
-      } catch (OperationCanceledException) {
+      } catch (OperationCanceledException) when (IsCanceled) {
         MarkCanceled();
         InvokeOnCanceled(onCanceled);
         throw;
@@ -282,6 +300,13 @@ namespace Firebase.Storage.Internal {
 
     internal CancellationToken UserCancellationToken => _userToken;
 
+    /// <summary>
+    /// Number of times <see cref="Pause" /> has taken effect. A step that was interrupted
+    /// compares it with the value it read before it started, which tells a pause from a failure
+    /// even when <see cref="Resume" /> has already ended the pause.
+    /// </summary>
+    internal int PauseCount => Volatile.Read(ref _pauseCount);
+
     private void OnExternalCancelRequested() {
       TaskCompletionSource<bool> gateToCancel = null;
       CancellationTokenSource chunkToCancel = null;
@@ -324,6 +349,7 @@ namespace Firebase.Storage.Internal {
           return false;
         }
         _state = _state == InternalState.Queued ? InternalState.Paused : InternalState.Pausing;
+        _pauseCount++;
         if (_pauseGate == null || _pauseGate.Task.IsCompleted) {
           _pauseGate = new TaskCompletionSource<bool>(
               TaskCreationOptions.RunContinuationsAsynchronously);

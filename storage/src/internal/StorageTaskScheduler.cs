@@ -63,8 +63,9 @@ namespace Firebase.Storage.Internal {
       /// <summary>
       /// Equivalent to <see cref="StorageTask.WaitIfPausedAsync(CancellationToken)" />, but
       /// releases this slot for the duration of the pause. Throws
-      /// <see cref="OperationCanceledException" /> if the transfer is cancelled while parked, in
-      /// which case the slot is not re-acquired.
+      /// <see cref="OperationCanceledException" /> if the transfer is cancelled while parked or
+      /// while it waits to get a slot back after the pause, in which case the slot is not
+      /// re-acquired.
       /// </summary>
       internal async Task WaitIfPausedAsync(StorageTask task, CancellationToken token) {
         while (true) {
@@ -81,7 +82,15 @@ namespace Firebase.Storage.Internal {
           if (!released) {
             return;
           }
-          await _semaphore.WaitAsync(token).ConfigureAwait(false);
+          // Cancelling the transfer must end this wait too, not only the caller's token.
+          if (token.CanBeCanceled) {
+            using (var linked = CancellationTokenSource.CreateLinkedTokenSource(
+                task.CancellationToken, token)) {
+              await _semaphore.WaitAsync(linked.Token).ConfigureAwait(false);
+            }
+          } else {
+            await _semaphore.WaitAsync(task.CancellationToken).ConfigureAwait(false);
+          }
           _held = true;
           // Loop: the transfer may have been paused again while the slot was being re-acquired.
         }
@@ -126,7 +135,7 @@ namespace Firebase.Storage.Internal {
               Firebase.Platform.FirebaseHandler.DefaultInstance;
           if (handler != null && handler.IsMainThread()) {
             // Hop off the Unity main thread once a slot is acquired so synchronous FileStream I/O
-            // never blocks main-thread frame updates.
+            // and native HTTP fast-path copies never block main-thread frame updates.
             return await Task.Run(() => action(slot)).ConfigureAwait(false);
           }
         }

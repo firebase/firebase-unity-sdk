@@ -21,6 +21,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
+using Firebase.Internal;
 using Firebase.Platform;
 
 namespace Firebase.Storage.Internal {
@@ -256,7 +257,8 @@ namespace Firebase.Storage.Internal {
       var memoryStream = destination as MemoryStream;
       while (true) {
         using (ResumableDownloadStream source =
-            await OpenStreamAsync(ownsStorageTask: false).ConfigureAwait(false)) {
+            await OpenStreamAsync(ownsStorageTask: false, disarmBetweenReads: false)
+                .ConfigureAwait(false)) {
           try {
             long totalBytes = source.Length;
             if (maxDownloadSizeBytes > 0 && totalBytes > maxDownloadSizeBytes) {
@@ -275,33 +277,26 @@ namespace Firebase.Storage.Internal {
               buffer = new byte[BufferSize];
             }
 
-            while (exact == null || source.Position < exact.Length) {
-              int read = exact != null
-                  ? await source.ReadAsync(
-                      exact,
-                      (int)source.Position,
-                      (int)Math.Min(BufferSize, exact.Length - source.Position),
-                      default).ConfigureAwait(false)
-                  : await source.ReadAsync(buffer, 0, buffer.Length, default)
-                      .ConfigureAwait(false);
-              if (read <= 0) {
-                break;
+            if (exact == null) {
+              await source.CopyToDestinationAsync(destination, buffer, maxDownloadSizeBytes)
+                  .ConfigureAwait(false);
+            } else {
+              while (source.Position < exact.Length) {
+                int read = await source.ReadAsync(
+                    exact,
+                    (int)source.Position,
+                    (int)Math.Min(BufferSize, exact.Length - source.Position),
+                    default).ConfigureAwait(false);
+                if (read <= 0) {
+                  break;
+                }
+                if (maxDownloadSizeBytes > 0 && source.Position > maxDownloadSizeBytes) {
+                  throw new IndexOutOfRangeException(
+                      $"Streamed file size ({Math.Max(source.Length, source.Position)} bytes) " +
+                      $"exceeded maximum allowed size of {maxDownloadSizeBytes} bytes.");
+                }
+                _storageTask.ThrowIfCanceled();
               }
-              if (maxDownloadSizeBytes > 0 && source.Position > maxDownloadSizeBytes) {
-                throw new IndexOutOfRangeException(
-                    $"Streamed file size ({Math.Max(source.Length, source.Position)} bytes) " +
-                    $"exceeded maximum allowed size of {maxDownloadSizeBytes} bytes.");
-              }
-              // Outside the retry step: a destination error propagates unchanged. Synchronous
-              // Write avoids Mono/IL2CPP POSIX BeginWrite ThreadPool bounces on the worker thread.
-              _storageTask.ThrowIfCanceled();
-              if (exact == null) {
-                destination.Write(buffer, 0, read);
-              }
-            }
-            if (exact != null) {
-              // Only shortens the result, and only if the server sent less than it announced.
-              memoryStream.SetLength(source.Position);
             }
             _storageTask.MarkCompleted();
             return;
@@ -320,7 +315,9 @@ namespace Firebase.Storage.Internal {
 
     // Issues the first GET for a stream (retrying within the download budget) and wraps the
     // response in a ResumableDownloadStream.
-    private async Task<ResumableDownloadStream> OpenStreamAsync(bool ownsStorageTask) {
+    private async Task<ResumableDownloadStream> OpenStreamAsync(
+        bool ownsStorageTask,
+        bool disarmBetweenReads = true) {
       var backoff = new RetryBackoff(_maxRetryTime);
       HttpResponseMessage response = await StorageHttpClient.SendAsync(
           _storageTask,
@@ -340,7 +337,9 @@ namespace Firebase.Storage.Internal {
             response,
             innerStream,
             GetResponseETag(response),
+            totalBytes,
             ownsStorageTask,
+            disarmBetweenReads,
             backoff);
       } catch {
         response.Dispose();
@@ -409,6 +408,7 @@ namespace Firebase.Storage.Internal {
     private sealed class ResumableDownloadStream : Stream {
       private readonly ResumableDownloadTask _owner;
       private readonly bool _ownsStorageTask;
+      private readonly bool _disarmBetweenReads;
       private readonly CancellationTokenRegistration _cancelRegistration;
       // Shared across reads so consecutive failures accumulate against one budget, and reset
       // whenever a read succeeds.
@@ -421,6 +421,8 @@ namespace Firebase.Storage.Internal {
       private CancellationTokenSource _connectionCts;
       private StallWatchdog _connectionWatchdog;
       private readonly string _expectedETag;
+      // Size of the object as the first response announced it, or -1 if it did not.
+      private readonly long _expectedLength;
       private long _bytesReadTotal;
       private bool _reportedInitialProgress;
       private bool _reachedEof;
@@ -431,13 +433,17 @@ namespace Firebase.Storage.Internal {
           HttpResponseMessage initialResponse,
           Stream initialStream,
           string initialETag,
+          long expectedLength,
           bool ownsStorageTask,
+          bool disarmBetweenReads,
           RetryBackoff backoff) {
         _owner = owner;
         _currentResponse = initialResponse;
         _currentStream = initialStream;
         _expectedETag = initialETag;
+        _expectedLength = expectedLength;
         _ownsStorageTask = ownsStorageTask;
+        _disarmBetweenReads = disarmBetweenReads;
         _backoff = backoff;
         InstallConnectionWatchdog();
 
@@ -471,6 +477,176 @@ namespace Firebase.Storage.Internal {
       }
 
       public override void Flush() {
+      }
+
+      internal async Task CopyToDestinationAsync(
+          Stream destination,
+          byte[] buffer,
+          long maxDownloadSizeBytes) {
+        ThrowIfDisposed();
+        if (_reachedEof) {
+          _owner._storageTask.ThrowIfCanceled();
+          return;
+        }
+
+        while (true) {
+          if (_owner._storageTask.IsPaused) {
+            await _owner._storageTask.WaitIfPausedAsync(_owner._storageTask.Slot, default)
+                .ConfigureAwait(false);
+            _backoff.Reset();
+            InstallConnectionWatchdog();
+          }
+          _owner._storageTask.ThrowIfCanceled();
+
+          Stream current;
+          StallWatchdog activeWatchdog;
+          CancellationTokenSource activeCts;
+          lock (_connectionLock) {
+            current = _currentStream;
+            activeWatchdog = _connectionWatchdog;
+            activeCts = _connectionCts;
+          }
+
+          if (current != null &&
+              (activeWatchdog == null || activeCts == null || activeCts.IsCancellationRequested) &&
+              !_owner._storageTask.IsPaused &&
+              !_owner._storageTask.IsCanceled) {
+            InstallConnectionWatchdog();
+            lock (_connectionLock) {
+              current = _currentStream;
+              activeWatchdog = _connectionWatchdog;
+              activeCts = _connectionCts;
+            }
+          }
+
+          if (current != null && activeWatchdog != null) {
+            if (current is INativeReadableStream nativeStream) {
+              Exception destinationError = null;
+              try {
+                activeWatchdog.Touch();
+                await nativeStream.PumpAsync(
+                    buffer,
+                    0,
+                    buffer.Length,
+                    read => {
+                      _bytesReadTotal += read;
+                      if (maxDownloadSizeBytes > 0 && _bytesReadTotal > maxDownloadSizeBytes) {
+                        throw new IndexOutOfRangeException(
+                            $"Streamed file size ({Math.Max(Length, _bytesReadTotal)} bytes) " +
+                            $"exceeded maximum allowed size of {maxDownloadSizeBytes} bytes.");
+                      }
+                      _backoff.Reset();
+                      _owner._downloadState.BytesTransferred = _bytesReadTotal;
+                      _owner._transferStateUpdater.Report();
+                      _reportedInitialProgress = true;
+                      activeWatchdog.Touch();
+                      _owner._storageTask.ThrowIfCanceled();
+                      try {
+                        destination.Write(buffer, 0, read);
+                      } catch (Exception ex) {
+                        destinationError = ex;
+                        throw;
+                      }
+                    },
+                    activeWatchdog.Token).ConfigureAwait(false);
+
+                ThrowIfEndedShort();
+                if (!_reportedInitialProgress) {
+                  _owner._downloadState.BytesTransferred = _bytesReadTotal;
+                  _owner._transferStateUpdater.Report();
+                  _reportedInitialProgress = true;
+                }
+                _reachedEof = true;
+                DisposeCurrentStream();
+                return;
+              } catch (Exception) when (_disposed != 0 && destinationError == null) {
+                DisposeCurrentStream();
+                throw new ObjectDisposedException(nameof(ResumableDownloadStream));
+              } catch (Exception ex) when (destinationError == null &&
+                                           StorageHttpClient.IsTransportException(ex)) {
+                bool pausedCancel = _owner._storageTask.IsPaused ||
+                    (activeCts != null && activeCts.IsCancellationRequested &&
+                     !activeWatchdog.TimedOut);
+                Exception failure = ex is OperationCanceledException canceled
+                    ? (Exception)activeWatchdog.AsStallException(canceled) ?? canceled
+                    : ex;
+                DisposeCurrentStream();
+
+                _owner._storageTask.ThrowIfCanceled();
+                if (pausedCancel) {
+                  if (_owner._storageTask.IsPaused) {
+                    await _owner._storageTask
+                        .WaitIfPausedAsync(_owner._storageTask.Slot, default)
+                        .ConfigureAwait(false);
+                  }
+                  _backoff.Reset();
+                  continue;
+                }
+
+                string context = $"Download stream at offset {_bytesReadTotal}";
+                _owner._logger?.LogMessage(LogLevel.Warning, $"{context} failed: {failure.Message}");
+                int pauseCount = _owner._storageTask.PauseCount;
+                try {
+                  await _backoff.DelayOrThrowAsync(
+                      true,
+                      failure,
+                      _owner._logger,
+                      context,
+                      _owner._storageTask.GetChunkCancellationToken()).ConfigureAwait(false);
+                } catch (OperationCanceledException) when (
+                    !_owner._storageTask.IsCanceled &&
+                    (_owner._storageTask.IsPaused ||
+                     _owner._storageTask.PauseCount != pauseCount)) {
+                  _backoff.Reset();
+                }
+                continue;
+              } catch {
+                DisposeCurrentStream();
+                throw;
+              }
+            }
+
+            // Generic stream (e.g. injected test HttpMessageHandler): use the standard ReadAsync loop.
+            while (true) {
+              int read = await ReadAsync(buffer, 0, buffer.Length, default, allowReconnect: true)
+                  .ConfigureAwait(false);
+              if (read <= 0) {
+                return;
+              }
+              if (maxDownloadSizeBytes > 0 && _bytesReadTotal > maxDownloadSizeBytes) {
+                throw new IndexOutOfRangeException(
+                    $"Streamed file size ({Math.Max(Length, _bytesReadTotal)} bytes) " +
+                    $"exceeded maximum allowed size of {maxDownloadSizeBytes} bytes.");
+              }
+              _owner._storageTask.ThrowIfCanceled();
+              destination.Write(buffer, 0, read);
+            }
+          }
+
+          string reconnectContext = $"Download stream reconnect at offset {_bytesReadTotal}";
+          Stream reconnected = null;
+          bool connected = await _owner._storageTask.RunAttemptAsync(
+              async watchdog => {
+                reconnected = await ReconnectAsync(watchdog).ConfigureAwait(false);
+              },
+              _backoff,
+              _owner._logger,
+              reconnectContext,
+              default).ConfigureAwait(false);
+          if (connected) {
+            if (reconnected == null) {
+              if (!_reportedInitialProgress) {
+                _owner._downloadState.BytesTransferred = _bytesReadTotal;
+                _owner._transferStateUpdater.Report();
+                _reportedInitialProgress = true;
+              }
+              _reachedEof = true;
+              DisposeCurrentStream();
+              return;
+            }
+            InstallConnectionWatchdog();
+          }
+        }
       }
 
       public override int Read(byte[] buffer, int offset, int count) {
@@ -557,10 +733,13 @@ namespace Firebase.Storage.Internal {
                       .ConfigureAwait(false);
                 }
               } finally {
-                activeWatchdog.Disarm();
+                if (_disarmBetweenReads) {
+                  activeWatchdog.Disarm();
+                }
               }
 
               if (read == 0) {
+                ThrowIfEndedShort();
                 if (!_reportedInitialProgress) {
                   _owner._downloadState.BytesTransferred = _bytesReadTotal;
                   _owner._transferStateUpdater.Report();
@@ -613,6 +792,7 @@ namespace Firebase.Storage.Internal {
 
               string context = $"Download stream at offset {_bytesReadTotal}";
               _owner._logger?.LogMessage(LogLevel.Warning, $"{context} failed: {failure.Message}");
+              int pauseCount = _owner._storageTask.PauseCount;
               try {
                 if (cancellationToken.CanBeCanceled) {
                   using (var linkedDelay = CancellationTokenSource.CreateLinkedTokenSource(
@@ -635,7 +815,8 @@ namespace Firebase.Storage.Internal {
               } catch (OperationCanceledException) when (
                   !_owner._storageTask.IsCanceled &&
                   !cancellationToken.IsCancellationRequested &&
-                  _owner._storageTask.IsPaused) {
+                  (_owner._storageTask.IsPaused ||
+                   _owner._storageTask.PauseCount != pauseCount)) {
                 _backoff.Reset();
               }
               continue;
@@ -686,6 +867,17 @@ namespace Firebase.Storage.Internal {
         }
       }
 
+      // Throws when a response ended before the size the server announced for the object was
+      // reached. Not every HTTP stack reports a connection that closed early as an error, so
+      // the clean end is turned into the transport failure it is here: the handlers around the
+      // callers retry it and resume with a Range request.
+      private void ThrowIfEndedShort() {
+        if (_bytesReadTotal < _expectedLength) {
+          throw new IOException(
+              $"The download ended after {_bytesReadTotal} of {_expectedLength} bytes.");
+        }
+      }
+
       private void InstallConnectionWatchdog() {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(
             _owner._storageTask.GetChunkCancellationToken());
@@ -722,15 +914,17 @@ namespace Firebase.Storage.Internal {
         try {
           if (_bytesReadTotal > 0 &&
               response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable) {
-            long? totalBytes = response.Content?.Headers?.ContentRange?.Length;
-            if (totalBytes.HasValue && totalBytes.Value != _bytesReadTotal) {
+            // The size in the 416, or else the size the first response announced.
+            long totalBytes = response.Content?.Headers?.ContentRange?.Length ?? _expectedLength;
+            if (totalBytes >= 0 && totalBytes != _bytesReadTotal) {
               throw ObjectChangedException("size");
             }
             response.Dispose();
             return null;
           }
           if (!response.IsSuccessStatusCode) {
-            throw await StorageHttpClient.CreateExceptionAsync(response).ConfigureAwait(false);
+            throw await StorageHttpClient.CreateExceptionAsync(response, watchdog.Token)
+                .ConfigureAwait(false);
           }
 
           string newETag = GetResponseETag(response);
