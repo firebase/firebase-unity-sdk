@@ -109,7 +109,7 @@ Support
 
 Release Notes
 -------------
-### Upcoming Release
+### 14.3.0
 -   Changes
     - General: The Firebase config files (`google-services.json` and
       `GoogleService-Info.plist`) are now processed directly by the Unity
