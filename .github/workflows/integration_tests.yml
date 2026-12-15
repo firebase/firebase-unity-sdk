@@ -276,10 +276,15 @@ jobs:
         shell: bash
         run: |
           if [[ -n "${GITHUB_EVENT_INPUTS_PACKAGED_SDK_RUN_ID}" ]]; then
-            unzip -q firebase_unity_sdk.zip -d ~/Downloads/
+            SDK_ZIP="firebase_unity_sdk.zip"
           else
-            curl -L "https://firebase.google.com/download/unity" -o ~/Downloads/firebase_unity_sdk.zip
-            unzip -q ~/Downloads/firebase_unity_sdk.zip -d ~/Downloads/
+            SDK_ZIP="${HOME}/Downloads/firebase_unity_sdk.zip"
+            curl -L "https://firebase.google.com/download/unity" -o "${SDK_ZIP}"
+          fi
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            7z x -y -bso0 -bsp0 "$(cygpath -w "${SDK_ZIP}")" -o"$(cygpath -w "${HOME}/Downloads")"
+          else
+            unzip -q "${SDK_ZIP}" -d ~/Downloads/
           fi
           CLEAN_APIS=$(echo ${NEEDS_CHECK_AND_PREPARE_OUTPUTS_APIS} | tr -d "'" | tr -d "\"")
           python scripts/gha/build_testapps.py \
@@ -487,10 +492,15 @@ jobs:
           # into non-blocking mode) the stdout pipe used by the test scripts.
           firebase emulators:start --only firestore > firestore-emulator.log 2>&1 &
           if [[ -n "${GITHUB_EVENT_INPUTS_PACKAGED_SDK_RUN_ID}" ]]; then
-            unzip -q firebase_unity_sdk.zip -d ~/Downloads/
+            SDK_ZIP="firebase_unity_sdk.zip"
           else
-            curl -L "https://firebase.google.com/download/unity" -o ~/Downloads/firebase_unity_sdk.zip
-            unzip -q ~/Downloads/firebase_unity_sdk.zip -d ~/Downloads/
+            SDK_ZIP="${HOME}/Downloads/firebase_unity_sdk.zip"
+            curl -L "https://firebase.google.com/download/unity" -o "${SDK_ZIP}"
+          fi
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            7z x -y -bso0 -bsp0 "$(cygpath -w "${SDK_ZIP}")" -o"$(cygpath -w "${HOME}/Downloads")"
+          else
+            unzip -q "${SDK_ZIP}" -d ~/Downloads/
           fi
           CLEAN_APIS=$(echo ${NEEDS_CHECK_AND_PREPARE_OUTPUTS_APIS} | tr -d "'" | tr -d "\"")
           python scripts/gha/build_testapps.py \

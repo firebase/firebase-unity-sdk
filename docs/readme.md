@@ -123,6 +123,11 @@ Release Notes
       to prevent R8 from crashing when minifying debug builds. Add
       `FirebaseExcludeErrorProneAnnotations` in a comment in your base Gradle
       template to opt out.
+    - Messaging (Android): Removed `android:label` and `android:icon` from the
+      generated `AndroidManifest.xml` template to avoid
+      `:unityLibrary:verifyReleaseResources` failures when building exported
+      Android Gradle projects
+      ([#1590](https://github.com/firebase/firebase-unity-sdk/issues/1590)).
 
 ### 14.2.0
 -   Changes
