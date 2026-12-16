@@ -37,7 +37,7 @@ set(FIREBASE_AUTH_ANDROID_DEPS
 )
 
 set(FIREBASE_CRASHLYTICS_ANDROID_DEPS
-    "com.google.firebase:firebase-crashlytics-ndk:21.1.1"
+    "com.google.firebase:firebase-crashlytics-ndk:21.1.0"
     "com.google.firebase:firebase-analytics:24.0.0"
 )
 
