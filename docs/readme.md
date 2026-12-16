@@ -111,6 +111,9 @@ Release Notes
 -------------
 ### 14.3.0
 -   Changes
+    - General: Update to Firebase C++ SDK version 14.3.0.
+    - General (Android): Update to Firebase Android BoM version 35.3.0.
+    - General (iOS): Update to Firebase CocoaPods version 13.3.0.
     - General: The Firebase config files (`google-services.json` and
       `GoogleService-Info.plist`) are now processed directly by the Unity
       Editor. Python is no longer required, and
