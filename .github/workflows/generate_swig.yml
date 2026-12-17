@@ -71,10 +71,6 @@ jobs:
         run: |
           pip install -r scripts/gha/requirements.txt
 
-      - name: Install OpenSSL (Linux)
-        run: |
-          sudo apt install openssl
-
       - name: Setup Swig Env
         shell: bash
         run: |
