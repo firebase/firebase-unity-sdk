@@ -166,19 +166,24 @@ namespace Firebase.AI
       private readonly bool? _isThought;
       public bool IsThought { get { return _isThought ?? false; } }
 
-      private readonly string _thoughtSignature;
+      /// <summary>
+      /// Opaque signature from the model. Send it back unchanged in later turns.
+      /// </summary>
+      public string ThoughtSignature { get; }
 
       /// <summary>
       /// Creates a `TextPart` with the given text.
       /// </summary>
       /// <param name="text">The text value to use.</param>
       /// <param name="speechMetadata">Optional SpeechMetadata used to guide speech generation.</param>
-      public TextPart(string text, SpeechMetadata? speechMetadata = null)
+      /// <param name="thoughtSignature">Opaque signature from the model. Send it back unchanged in later turns.</param>
+      public TextPart(string text, SpeechMetadata? speechMetadata = null,
+          string thoughtSignature = null)
       {
         Text = text;
         SpeechMetadata = speechMetadata;
         _isThought = null;
-        _thoughtSignature = null;
+        ThoughtSignature = thoughtSignature;
       }
 
       /// <summary>
@@ -189,7 +194,7 @@ namespace Firebase.AI
         Text = text;
         SpeechMetadata = null;
         _isThought = isThought;
-        _thoughtSignature = thoughtSignature;
+        ThoughtSignature = thoughtSignature;
       }
 
       Dictionary<string, object> Part.ToJson()
@@ -200,7 +205,7 @@ namespace Firebase.AI
 
         jsonDict.AddIfHasValue("speechMetadata", SpeechMetadata?.ToJson());
         jsonDict.AddIfHasValue("thought", _isThought);
-        jsonDict.AddIfHasValue("thoughtSignature", _thoughtSignature);
+        jsonDict.AddIfHasValue("thoughtSignature", ThoughtSignature);
         return jsonDict;
       }
     }
@@ -223,7 +228,10 @@ namespace Firebase.AI
       private readonly bool? _isThought;
       public bool IsThought { get { return _isThought ?? false; } }
 
-      private readonly string _thoughtSignature;
+      /// <summary>
+      /// Opaque signature from the model. Send it back unchanged in later turns.
+      /// </summary>
+      public string ThoughtSignature { get; }
 
       /// <summary>
       /// Creates an `InlineDataPart` from data and a MIME type.
@@ -239,12 +247,13 @@ namespace Firebase.AI
       /// <param name="data">The data representation of an image, video, audio or document; see [input files and
       ///     requirements](https://firebase.google.com/docs/vertex-ai/input-file-requirements) for
       ///     supported media types.</param>
-      public InlineDataPart(string mimeType, byte[] data)
+      /// <param name="thoughtSignature">Opaque signature from the model. Send it back unchanged in later turns.</param>
+      public InlineDataPart(string mimeType, byte[] data, string thoughtSignature = null)
       {
         MimeType = mimeType;
         Data = data;
         _isThought = null;
-        _thoughtSignature = null;
+        ThoughtSignature = thoughtSignature;
       }
 
       internal InlineDataPart(string mimeType, byte[] data, bool? isThought, string thoughtSignature)
@@ -252,7 +261,7 @@ namespace Firebase.AI
         MimeType = mimeType;
         Data = data;
         _isThought = isThought;
-        _thoughtSignature = thoughtSignature;
+        ThoughtSignature = thoughtSignature;
       }
 
       Dictionary<string, object> Part.ToJson()
@@ -265,7 +274,7 @@ namespace Firebase.AI
         }
       };
         jsonDict.AddIfHasValue("thought", _isThought);
-        jsonDict.AddIfHasValue("thoughtSignature", _thoughtSignature);
+        jsonDict.AddIfHasValue("thoughtSignature", ThoughtSignature);
         return jsonDict;
       }
     }
@@ -284,8 +293,13 @@ namespace Firebase.AI
       /// </summary>
       public System.Uri Uri { get; }
 
-      // This Part can only come from the user, and thus will never be a thought.
-      public bool IsThought { get { return false; } }
+      private readonly bool? _isThought;
+      public bool IsThought { get { return _isThought ?? false; } }
+
+      /// <summary>
+      /// Opaque signature from the model. Send it back unchanged in later turns.
+      /// </summary>
+      public string ThoughtSignature { get; }
 
       /// <summary>
       /// Constructs a new file data part.
@@ -296,17 +310,36 @@ namespace Firebase.AI
       ///     for supported values.</param>
       /// <param name="uri">The `"gs://"`-prefixed URI of the file in Cloud Storage for Firebase, for example,
       ///     `"gs://bucket-name/path/image.jpg"`</param>
-      public FileDataPart(string mimeType, System.Uri uri) { MimeType = mimeType; Uri = uri; }
+      /// <param name="thoughtSignature">Opaque signature from the model. Send it back unchanged in later turns.</param>
+      public FileDataPart(string mimeType, System.Uri uri, string thoughtSignature = null)
+      {
+        MimeType = mimeType;
+        Uri = uri;
+        _isThought = null;
+        ThoughtSignature = thoughtSignature;
+      }
+
+      internal FileDataPart(string mimeType, System.Uri uri, bool? isThought,
+          string thoughtSignature)
+      {
+        MimeType = mimeType;
+        Uri = uri;
+        _isThought = isThought;
+        ThoughtSignature = thoughtSignature;
+      }
 
       Dictionary<string, object> Part.ToJson()
       {
-        return new Dictionary<string, object>() {
+        var jsonDict = new Dictionary<string, object>() {
         { "fileData", new Dictionary<string, object>() {
             { "mimeType", MimeType },
             { "fileUri", Uri.AbsoluteUri }
           }
         }
       };
+        jsonDict.AddIfHasValue("thought", _isThought);
+        jsonDict.AddIfHasValue("thoughtSignature", ThoughtSignature);
+        return jsonDict;
       }
     }
 
@@ -331,19 +364,49 @@ namespace Firebase.AI
       private readonly bool? _isThought;
       public bool IsThought { get { return _isThought ?? false; } }
 
-      private readonly string _thoughtSignature;
+      /// <summary>
+      /// Opaque signature from the model. Send it back unchanged in later turns.
+      /// </summary>
+      public string ThoughtSignature { get; }
+
+      private static Dictionary<string, object> CopyArgs(IReadOnlyDictionary<string, object> args)
+      {
+        if (args == null)
+        {
+          return new Dictionary<string, object>();
+        }
+        var copy = new Dictionary<string, object>(args.Count);
+        foreach (var kvp in args)
+        {
+          copy[kvp.Key] = kvp.Value;
+        }
+        return copy;
+      }
+
+      /// <summary>
+      /// Constructs a new `FunctionCallPart`.
+      /// </summary>
+      /// <param name="name">The name of the registered function to call.</param>
+      /// <param name="args">The function parameters and values, matching the registered schema.</param>
+      /// <param name="id">An optional identifier that should be passed along in the FunctionResponsePart.</param>
+      /// <param name="thoughtSignature">Opaque signature from the model. Send it back unchanged in later turns.</param>
+      public FunctionCallPart(string name, IReadOnlyDictionary<string, object> args,
+          string id = null, string thoughtSignature = null)
+          : this(name, args, id, null, thoughtSignature)
+      {
+      }
 
       /// <summary>
       /// Intended for internal use only.
       /// </summary>
-      internal FunctionCallPart(string name, IDictionary<string, object> args, string id,
+      internal FunctionCallPart(string name, IReadOnlyDictionary<string, object> args, string id,
           bool? isThought, string thoughtSignature)
       {
         Name = name;
-        Args = new Dictionary<string, object>(args);
+        Args = CopyArgs(args);
         Id = id;
         _isThought = isThought;
-        _thoughtSignature = thoughtSignature;
+        ThoughtSignature = thoughtSignature;
       }
 
       Dictionary<string, object> Part.ToJson()
@@ -358,7 +421,7 @@ namespace Firebase.AI
         { "functionCall", innerDict }
       };
         jsonDict.AddIfHasValue("thought", _isThought);
-        jsonDict.AddIfHasValue("thoughtSignature", _thoughtSignature);
+        jsonDict.AddIfHasValue("thoughtSignature", ThoughtSignature);
         return jsonDict;
       }
     }
@@ -440,7 +503,10 @@ namespace Firebase.AI
       private readonly bool? _isThought;
       public bool IsThought { get { return _isThought ?? false; } }
 
-      private readonly string _thoughtSignature;
+      /// <summary>
+      /// Opaque signature from the model. Send it back unchanged in later turns.
+      /// </summary>
+      public string ThoughtSignature { get; }
 
       private static CodeLanguage ParseLanguage(string str)
       {
@@ -464,6 +530,21 @@ namespace Firebase.AI
       }
 
       /// <summary>
+      /// Constructs a new `ExecutableCodePart`.
+      /// </summary>
+      /// <param name="language">The programming language of the code.</param>
+      /// <param name="code">The code that was executed.</param>
+      /// <param name="thoughtSignature">Opaque signature from the model. Send it back unchanged in later turns.</param>
+      public ExecutableCodePart(CodeLanguage language, string code,
+          string thoughtSignature = null)
+      {
+        Language = language;
+        Code = code;
+        _isThought = null;
+        ThoughtSignature = thoughtSignature;
+      }
+
+      /// <summary>
       /// Intended for internal use only.
       /// </summary>
       internal ExecutableCodePart(string language, string code,
@@ -472,7 +553,7 @@ namespace Firebase.AI
         Language = ParseLanguage(language);
         Code = code;
         _isThought = isThought;
-        _thoughtSignature = thoughtSignature;
+        ThoughtSignature = thoughtSignature;
       }
 
       Dictionary<string, object> Part.ToJson()
@@ -485,7 +566,7 @@ namespace Firebase.AI
         }
       };
         jsonDict.AddIfHasValue("thought", _isThought);
-        jsonDict.AddIfHasValue("thoughtSignature", _thoughtSignature);
+        jsonDict.AddIfHasValue("thoughtSignature", ThoughtSignature);
         return jsonDict;
       }
     }
@@ -527,7 +608,10 @@ namespace Firebase.AI
       private readonly bool? _isThought;
       public bool IsThought { get { return _isThought ?? false; } }
 
-      private readonly string _thoughtSignature;
+      /// <summary>
+      /// Opaque signature from the model. Send it back unchanged in later turns.
+      /// </summary>
+      public string ThoughtSignature { get; }
 
       private static ExecutionOutcome ParseOutcome(string str)
       {
@@ -556,6 +640,21 @@ namespace Firebase.AI
       }
 
       /// <summary>
+      /// Constructs a new `CodeExecutionResultPart`.
+      /// </summary>
+      /// <param name="outcome">The outcome of the code execution.</param>
+      /// <param name="output">The output of the code execution.</param>
+      /// <param name="thoughtSignature">Opaque signature from the model. Send it back unchanged in later turns.</param>
+      public CodeExecutionResultPart(ExecutionOutcome outcome, string output,
+          string thoughtSignature = null)
+      {
+        Outcome = outcome;
+        Output = output;
+        _isThought = null;
+        ThoughtSignature = thoughtSignature;
+      }
+
+      /// <summary>
       /// Intended for internal use only.
       /// </summary>
       internal CodeExecutionResultPart(string outcome, string output,
@@ -564,7 +663,7 @@ namespace Firebase.AI
         Outcome = ParseOutcome(outcome);
         Output = output;
         _isThought = isThought;
-        _thoughtSignature = thoughtSignature;
+        ThoughtSignature = thoughtSignature;
       }
 
       Dictionary<string, object> Part.ToJson()
@@ -577,7 +676,7 @@ namespace Firebase.AI
         }
       };
         jsonDict.AddIfHasValue("thought", _isThought);
-        jsonDict.AddIfHasValue("thoughtSignature", _thoughtSignature);
+        jsonDict.AddIfHasValue("thoughtSignature", ThoughtSignature);
         return jsonDict;
       }
     }
@@ -616,6 +715,24 @@ namespace Firebase.AI
       return new InlineDataPart(
         jsonDict.ParseValue<string>("mimeType", JsonParseOptions.ThrowEverything),
         Convert.FromBase64String(jsonDict.ParseValue<string>("data", JsonParseOptions.ThrowEverything)),
+        isThought,
+        thoughtSignature);
+    }
+
+    private static Part FileDataPartFromJson(Dictionary<string, object> jsonDict,
+        bool? isThought, string thoughtSignature)
+    {
+      if (!jsonDict.TryParseValue("fileUri", out string rawUri, JsonParseOptions.None) ||
+          !System.Uri.TryCreate(rawUri, System.UriKind.Absolute, out var fileUri))
+      {
+#if FIREBASEAI_DEBUG_LOGGING
+        UnityEngine.Debug.LogWarning($"Skipping fileData part with missing or invalid fileUri: '{rawUri}'.");
+#endif
+        return null;
+      }
+      return new FileDataPart(
+        jsonDict.ParseValue<string>("mimeType", JsonParseOptions.None, defaultValue: ""),
+        fileUri,
         isThought,
         thoughtSignature);
     }
@@ -659,6 +776,12 @@ namespace Firebase.AI
           out var inlineDataPart))
       {
         return inlineDataPart;
+      }
+      else if (jsonDict.TryParseObject("fileData",
+          innerDict => FileDataPartFromJson(innerDict, isThought, thoughtSignature),
+          out var fileDataPart))
+      {
+        return fileDataPart;
       }
       else if (jsonDict.TryParseObject("executableCode",
           innerDict => ExecutableCodePartFromJson(innerDict, isThought, thoughtSignature),
