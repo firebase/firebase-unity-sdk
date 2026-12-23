@@ -134,6 +134,22 @@ if(DEFINED CMAKE_TOOLCHAIN_FILE AND NOT ANDROID)
 endif()
 
 project(firebase_unity NONE)
+
+# Set the default macOS deployment target after project(... NONE) (which loads
+# any toolchain file and resolves APPLE/CMAKE_SYSTEM_NAME) and before enabling
+# languages, so CMake passes -mmacosx-version-min to compiler checks and all
+# subprojects (including firebase-cpp-sdk). Matches firebase-ios-sdk
+# (.macOS(.v11)) and Unity 6.
+if(APPLE AND NOT FIREBASE_IOS_BUILD AND NOT FIREBASE_ANDROID_BUILD
+   AND NOT ANDROID AND NOT DEFINED ANDROID_NDK
+   AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS"
+   AND NOT CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+  if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0"
+        CACHE STRING "Minimum macOS deployment target" FORCE)
+  endif()
+endif()
+
 enable_language(C)
 enable_language(CXX)
 

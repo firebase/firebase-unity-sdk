@@ -405,7 +405,7 @@ def get_macos_args():
     Returns:
       cmake args for macos platform.
   """
-  result_args = []
+  result_args = ['-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0']
   global g_target_architectures
   # get architecture setup global g_target_architectures
   if FLAGS.architecture:

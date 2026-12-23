@@ -109,6 +109,14 @@ Support
 
 Release Notes
 -------------
+### Upcoming
+-   Changes
+    - General (macOS): Set the default macOS deployment target
+      (`CMAKE_OSX_DEPLOYMENT_TARGET`) to 11.0 so prebuilt macOS desktop
+      plugins load on macOS 11 and later instead of requiring macOS 15+
+      libc++ symbols.
+      ([#1594](https://github.com/firebase/firebase-unity-sdk/issues/1594))
+
 ### 14.3.0
 -   Changes
     - General: Update to Firebase C++ SDK version 14.3.0.
