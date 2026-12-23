@@ -447,6 +447,15 @@ namespace Firebase.AI
       /// The id from the FunctionCallPart this is in response to.
       /// </summary>
       public string Id { get; }
+      /// <summary>
+      /// Optional scheduling behavior for non-blocking function responses in a Live session.
+      /// Not supported by all models; leave `null` when unsupported.
+      ///
+      /// > Warning: Non-blocking function calling in the Live API is in Public Preview, which means
+      /// that the feature is not subject to any SLA or deprecation policy and could change in
+      /// backwards-incompatible ways.
+      /// </summary>
+      public FunctionResponseScheduling? Scheduling { get; }
 
       // This Part can only come from the user, and thus will never be a thought.
       public bool IsThought { get { return false; } }
@@ -457,11 +466,16 @@ namespace Firebase.AI
       /// <param name="name">The name of the function that was called.</param>
       /// <param name="response">The function's response.</param>
       /// <param name="id">The id from the FunctionCallPart this is in response to.</param>
-      public FunctionResponsePart(string name, IDictionary<string, object> response, string id = null)
+      /// <param name="scheduling">Optional scheduling behavior for non-blocking function responses
+      ///   in a Live session (Public Preview). Not supported by all models; leave `null` when
+      ///   unsupported.</param>
+      public FunctionResponsePart(string name, IDictionary<string, object> response,
+          string id = null, FunctionResponseScheduling? scheduling = null)
       {
         Name = name;
         Response = new Dictionary<string, object>(response);
         Id = id;
+        Scheduling = scheduling;
       }
 
       Dictionary<string, object> Part.ToJson()
@@ -473,6 +487,10 @@ namespace Firebase.AI
         if (!string.IsNullOrEmpty(Id))
         {
           result["id"] = Id;
+        }
+        if (Scheduling.HasValue)
+        {
+          result["scheduling"] = Scheduling.Value.FunctionResponseSchedulingToString();
         }
         return new Dictionary<string, object>() {
         { "functionResponse", result }

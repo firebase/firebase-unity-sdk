@@ -224,6 +224,11 @@ namespace Firebase.Sample.FirebaseAI
         InternalTestLiveSessionVoiceActivityParsing,
         InternalTestLiveSessionResponseUsageMetadata,
         InternalTestPartThoughtSignatureSerialization,
+        InternalTestLiveFunctionBehaviorSerialization,
+        InternalTestFunctionResponseSchedulingSerialization,
+        InternalTestLiveGenerationConfigThinkingConfigSerialization,
+        InternalTestLiveSessionInteractionStatusParsing,
+        InternalTestLiveSessionShouldEndReceiveStream,
       };
 
       // Create the set of tests, combining the above lists.
@@ -2431,6 +2436,454 @@ namespace Firebase.Sample.FirebaseAI
       {
         System.Globalization.CultureInfo.CurrentCulture = originalCulture;
       }
+
+      return Task.CompletedTask;
+    }
+
+    Task InternalTestLiveFunctionBehaviorSerialization()
+    {
+      AssertEq("LiveFunctionBehavior member count",
+          Enum.GetNames(typeof(LiveFunctionBehavior)).Length, 2);
+      AssertEq("LiveFunctionBehavior.Blocking value", (int)LiveFunctionBehavior.Blocking, 0);
+      AssertEq("LiveFunctionBehavior.NonBlocking value", (int)LiveFunctionBehavior.NonBlocking, 1);
+
+      var schemaParams = new Dictionary<string, Schema>
+      {
+        { "city", Schema.String("The city name.") }
+      };
+      var jsonSchemaParams = new Dictionary<string, JsonSchema>
+      {
+        { "city", JsonSchema.String("The city name.") }
+      };
+      Func<string, string> lookupWeather = city => city;
+
+      var cases = new (LiveFunctionBehavior? Input, string Expected)[]
+      {
+        (null, null),
+        (LiveFunctionBehavior.Blocking, "BLOCKING"),
+        (LiveFunctionBehavior.NonBlocking, "NON_BLOCKING"),
+      };
+
+      foreach (var testCase in cases)
+      {
+        // 1. Schema constructor
+        var schemaDecl = testCase.Input.HasValue
+            ? new FunctionDeclaration("get_weather", "Gets weather.", schemaParams, behavior: testCase.Input)
+            : new FunctionDeclaration("get_weather", "Gets weather.", schemaParams);
+        AssertType("schemaDecl round-trip",
+            Json.Deserialize(Json.Serialize(schemaDecl.ToJson())),
+            out Dictionary<string, object> schemaJson);
+        if (testCase.Expected == null)
+        {
+          Assert("Schema FunctionDeclaration should omit behavior when null", !schemaJson.ContainsKey("behavior"));
+        }
+        else
+        {
+          AssertEq($"Schema FunctionDeclaration behavior ({testCase.Input})", schemaJson["behavior"], testCase.Expected);
+        }
+
+        // 2. JsonSchema constructor
+        var jsonSchemaDecl = testCase.Input.HasValue
+            ? new FunctionDeclaration("get_weather", "Gets weather.", jsonSchemaParams, behavior: testCase.Input)
+            : new FunctionDeclaration("get_weather", "Gets weather.", jsonSchemaParams);
+        AssertType("jsonSchemaDecl round-trip",
+            Json.Deserialize(Json.Serialize(jsonSchemaDecl.ToJson())),
+            out Dictionary<string, object> jsonSchemaJson);
+        if (testCase.Expected == null)
+        {
+          Assert("JsonSchema FunctionDeclaration should omit behavior when null", !jsonSchemaJson.ContainsKey("behavior"));
+        }
+        else
+        {
+          AssertEq($"JsonSchema FunctionDeclaration behavior ({testCase.Input})", jsonSchemaJson["behavior"], testCase.Expected);
+        }
+
+        // 3. AutoFunctionDeclaration constructor
+        var autoDecl = testCase.Input.HasValue
+            ? new AutoFunctionDeclaration(lookupWeather, "Gets weather.", "get_weather", behavior: testCase.Input)
+            : new AutoFunctionDeclaration(lookupWeather, "Gets weather.", "get_weather");
+        AssertType("autoDecl round-trip",
+            Json.Deserialize(Json.Serialize(autoDecl.ToJson())),
+            out Dictionary<string, object> autoJson);
+        if (testCase.Expected == null)
+        {
+          Assert("AutoFunctionDeclaration should omit behavior when null", !autoJson.ContainsKey("behavior"));
+        }
+        else
+        {
+          AssertEq($"AutoFunctionDeclaration behavior ({testCase.Input})", autoJson["behavior"], testCase.Expected);
+        }
+
+        // 4. Tool wrapper preserves behavior for both declaration kinds
+        AssertType("Tool(FunctionDeclaration) round-trip",
+            Json.Deserialize(Json.Serialize(new Tool(schemaDecl).ToJson())),
+            out Dictionary<string, object> toolJson);
+        AssertType("tool functionDeclarations", toolJson["functionDeclarations"], out List<object> toolDecls);
+        AssertType("tool decl[0]", toolDecls[0], out Dictionary<string, object> toolDecl0);
+        if (testCase.Expected == null)
+        {
+          Assert("Tool FunctionDeclaration should omit behavior when null", !toolDecl0.ContainsKey("behavior"));
+        }
+        else
+        {
+          AssertEq($"Tool FunctionDeclaration behavior ({testCase.Input})", toolDecl0["behavior"], testCase.Expected);
+        }
+
+        AssertType("Tool(AutoFunctionDeclaration) round-trip",
+            Json.Deserialize(Json.Serialize(new Tool(autoDecl).ToJson())),
+            out Dictionary<string, object> autoToolJson);
+        AssertType("autoTool functionDeclarations", autoToolJson["functionDeclarations"], out List<object> autoToolDecls);
+        AssertType("autoTool decl[0]", autoToolDecls[0], out Dictionary<string, object> autoToolDecl0);
+        if (testCase.Expected == null)
+        {
+          Assert("Tool AutoFunctionDeclaration should omit behavior when null", !autoToolDecl0.ContainsKey("behavior"));
+        }
+        else
+        {
+          AssertEq($"Tool AutoFunctionDeclaration behavior ({testCase.Input})", autoToolDecl0["behavior"], testCase.Expected);
+        }
+      }
+
+      // Default struct omits behavior
+      var defaultDecl = default(FunctionDeclaration);
+      Assert("default FunctionDeclaration should omit behavior", !defaultDecl.ToJson().ContainsKey("behavior"));
+
+      bool caughtUnknownBehavior = false;
+      try
+      {
+        _ = ((LiveFunctionBehavior)99).LiveFunctionBehaviorToString();
+      }
+      catch (ArgumentOutOfRangeException)
+      {
+        caughtUnknownBehavior = true;
+      }
+      Assert("Expected ArgumentOutOfRangeException for unknown LiveFunctionBehavior", caughtUnknownBehavior);
+
+      return Task.CompletedTask;
+    }
+
+    Task InternalTestFunctionResponseSchedulingSerialization()
+    {
+      AssertEq("FunctionResponseScheduling member count",
+          Enum.GetNames(typeof(FunctionResponseScheduling)).Length, 3);
+      AssertEq("FunctionResponseScheduling.Silent value", (int)FunctionResponseScheduling.Silent, 0);
+      AssertEq("FunctionResponseScheduling.WhenIdle value", (int)FunctionResponseScheduling.WhenIdle, 1);
+      AssertEq("FunctionResponseScheduling.Interrupt value", (int)FunctionResponseScheduling.Interrupt, 2);
+
+      var payload = new Dictionary<string, object> { { "forecast", "Sunny, 68F" } };
+      var cases = new (FunctionResponseScheduling? Input, string Expected)[]
+      {
+        (null, null),
+        (FunctionResponseScheduling.Silent, "SILENT"),
+        (FunctionResponseScheduling.WhenIdle, "WHEN_IDLE"),
+        (FunctionResponseScheduling.Interrupt, "INTERRUPT"),
+      };
+
+      foreach (var testCase in cases)
+      {
+        var part = testCase.Input.HasValue
+            ? new ModelContent.FunctionResponsePart("get_weather", payload, id: "call_1", scheduling: testCase.Input)
+            : new ModelContent.FunctionResponsePart("get_weather", payload, id: "call_1");
+
+        AssertEq($"FunctionResponsePart.Scheduling ({testCase.Input})", part.Scheduling, testCase.Input);
+
+        var rawPartJson = ((ModelContent.Part)part).ToJson();
+        AssertType("part round-trip",
+            Json.Deserialize(Json.Serialize(rawPartJson)),
+            out Dictionary<string, object> roundTripped);
+        AssertType("functionResponse object",
+            roundTripped["functionResponse"],
+            out Dictionary<string, object> frDict);
+
+        AssertEq("functionResponse.name", frDict["name"], "get_weather");
+        AssertEq("functionResponse.id", frDict["id"], "call_1");
+        if (testCase.Expected == null)
+        {
+          Assert("FunctionResponsePart should omit scheduling when null", !frDict.ContainsKey("scheduling"));
+        }
+        else
+        {
+          AssertEq($"FunctionResponsePart scheduling ({testCase.Input})", frDict["scheduling"], testCase.Expected);
+        }
+      }
+
+      // Scheduling set without an explicit call id
+      var noIdPart = new ModelContent.FunctionResponsePart(
+          "get_weather", payload, scheduling: FunctionResponseScheduling.Interrupt);
+      AssertType("noId part round-trip",
+          Json.Deserialize(Json.Serialize(((ModelContent.Part)noIdPart).ToJson())),
+          out Dictionary<string, object> noIdOuter);
+      AssertType("noId functionResponse",
+          noIdOuter["functionResponse"],
+          out Dictionary<string, object> noIdInner);
+      Assert("noId functionResponse should omit id", !noIdInner.ContainsKey("id"));
+      AssertEq("noId functionResponse scheduling", noIdInner["scheduling"], "INTERRUPT");
+
+      // Helper factory and default struct omit scheduling
+      var helperContent = ModelContent.FunctionResponse("get_weather", payload, "call_2");
+      AssertType("helper content round-trip",
+          Json.Deserialize(Json.Serialize(helperContent.ToJson())),
+          out Dictionary<string, object> helperJson);
+      AssertType("helper parts", helperJson["parts"], out List<object> helperParts);
+      AssertType("helper part[0]", helperParts[0], out Dictionary<string, object> helperPart0);
+      AssertType("helper functionResponse", helperPart0["functionResponse"], out Dictionary<string, object> helperFr);
+      Assert("ModelContent.FunctionResponse should omit scheduling", !helperFr.ContainsKey("scheduling"));
+
+      var defaultPart = default(ModelContent.FunctionResponsePart);
+      AssertEq<FunctionResponseScheduling?>("default part Scheduling", defaultPart.Scheduling, null);
+      AssertType("default functionResponse",
+          ((ModelContent.Part)defaultPart).ToJson()["functionResponse"],
+          out Dictionary<string, object> defaultFr);
+      Assert("default FunctionResponsePart should omit scheduling", !defaultFr.ContainsKey("scheduling"));
+
+      bool caughtUnknownScheduling = false;
+      try
+      {
+        _ = ((FunctionResponseScheduling)99).FunctionResponseSchedulingToString();
+      }
+      catch (ArgumentOutOfRangeException)
+      {
+        caughtUnknownScheduling = true;
+      }
+      Assert("Expected ArgumentOutOfRangeException for unknown FunctionResponseScheduling", caughtUnknownScheduling);
+
+      return Task.CompletedTask;
+    }
+
+    Task InternalTestLiveGenerationConfigThinkingConfigSerialization()
+    {
+      // 1. Omitted when null
+      var emptyConfig = new LiveGenerationConfig();
+      AssertType("empty LiveGenerationConfig round-trip",
+          Json.Deserialize(Json.Serialize(emptyConfig.ToJson())),
+          out Dictionary<string, object> emptyJson);
+      Assert("Empty LiveGenerationConfig should omit thinkingConfig", !emptyJson.ContainsKey("thinkingConfig"));
+
+      var audioOnlyConfig = new LiveGenerationConfig(
+          responseModalities: new[] { ResponseModality.Audio });
+      AssertType("audioOnly LiveGenerationConfig round-trip",
+          Json.Deserialize(Json.Serialize(audioOnlyConfig.ToJson())),
+          out Dictionary<string, object> audioOnlyJson);
+      Assert("Audio-only LiveGenerationConfig should omit thinkingConfig", !audioOnlyJson.ContainsKey("thinkingConfig"));
+
+      // 2. Populated with ThinkingLevel.Medium and includeThoughts: true
+      var thinkingConfig = new LiveGenerationConfig(
+          responseModalities: new[] { ResponseModality.Audio },
+          speechConfig: SpeechConfig.UsePrebuiltVoice("Puck"),
+          thinkingConfig: new ThinkingConfig(
+              thinkingLevel: ThinkingConfig.ThinkingLevel.Medium,
+              includeThoughts: true));
+      AssertType("thinking LiveGenerationConfig round-trip",
+          Json.Deserialize(Json.Serialize(thinkingConfig.ToJson())),
+          out Dictionary<string, object> thinkingLiveJson);
+      Assert("LiveGenerationConfig missing thinkingConfig", thinkingLiveJson.ContainsKey("thinkingConfig"));
+      AssertType("thinkingConfig dict",
+          thinkingLiveJson["thinkingConfig"],
+          out Dictionary<string, object> thinkingDict);
+      AssertEq("thinkingConfig.thinkingLevel", thinkingDict["thinkingLevel"], "MEDIUM");
+      AssertEq("thinkingConfig.includeThoughts", thinkingDict["includeThoughts"], true);
+      Assert("thinkingConfig should omit thinkingBudget", !thinkingDict.ContainsKey("thinkingBudget"));
+      Assert("LiveGenerationConfig should keep speechConfig", thinkingLiveJson.ContainsKey("speechConfig"));
+      Assert("LiveGenerationConfig should keep responseModalities", thinkingLiveJson.ContainsKey("responseModalities"));
+
+      // 3. Low and High without includeThoughts
+      foreach (var levelCase in new (ThinkingConfig.ThinkingLevel Level, string Wire)[]
+      {
+        (ThinkingConfig.ThinkingLevel.Low, "LOW"),
+        (ThinkingConfig.ThinkingLevel.High, "HIGH"),
+      })
+      {
+        var cfg = new LiveGenerationConfig(thinkingConfig: new ThinkingConfig(levelCase.Level));
+        AssertType("levelConfig round-trip",
+            Json.Deserialize(Json.Serialize(cfg.ToJson())),
+            out Dictionary<string, object> cfgJson);
+        AssertType("level thinkingConfig", cfgJson["thinkingConfig"], out Dictionary<string, object> levelDict);
+        AssertEq($"thinkingLevel ({levelCase.Level})", levelDict["thinkingLevel"], levelCase.Wire);
+        Assert("includeThoughts should be omitted when null", !levelDict.ContainsKey("includeThoughts"));
+      }
+
+      return Task.CompletedTask;
+    }
+
+    Task InternalTestLiveSessionInteractionStatusParsing()
+    {
+      AssertEq("InteractionStatus.Unspecified value", (int)InteractionStatus.Unspecified, 0);
+      AssertEq("InteractionStatus.InProgress value", (int)InteractionStatus.InProgress, 1);
+      AssertEq("InteractionStatus.Idle value", (int)InteractionStatus.Idle, 2);
+      AssertEq("InteractionStatus member count (deprecated REQUIRES_ACTION excluded)",
+          Enum.GetNames(typeof(InteractionStatus)).Length, 3);
+
+      // 1. Absent interactionStatus -> null
+      var absentDict = new Dictionary<string, object>
+      {
+        { "serverContent", new Dictionary<string, object> { { "turnComplete", true } } }
+      };
+      AssertType("absent round-trip",
+          Json.Deserialize(Json.Serialize(absentDict)),
+          out Dictionary<string, object> absentParsed);
+      LiveSessionResponse? absentResp = LiveSessionResponse.FromJson(absentParsed);
+      Assert("Expected response for absent interactionStatus", absentResp.HasValue);
+      AssertType("absent LiveSessionContent", absentResp.Value.Message, out LiveSessionContent absentContent);
+      AssertEq("absent TurnComplete", absentContent.TurnComplete, true);
+      AssertEq<InteractionStatus?>("absent InteractionStatus", absentContent.InteractionStatus, null);
+
+      // 2. Explicit null interactionStatus -> null
+      var nullDict = new Dictionary<string, object>
+      {
+        { "serverContent", new Dictionary<string, object> {
+          { "turnComplete", true },
+          { "interactionStatus", null }
+        } }
+      };
+      AssertType("null round-trip",
+          Json.Deserialize(Json.Serialize(nullDict)),
+          out Dictionary<string, object> nullParsed);
+      LiveSessionResponse? nullResp = LiveSessionResponse.FromJson(nullParsed);
+      Assert("Expected response for null interactionStatus", nullResp.HasValue);
+      AssertType("null LiveSessionContent", nullResp.Value.Message, out LiveSessionContent nullContent);
+      AssertEq<InteractionStatus?>("null InteractionStatus", nullContent.InteractionStatus, null);
+
+      // 3. Known, deprecated, and unknown wire strings
+      var statusCases = new (string Wire, InteractionStatus Expected)[]
+      {
+        ("INTERACTION_STATUS_UNSPECIFIED", InteractionStatus.Unspecified),
+        ("IN_PROGRESS", InteractionStatus.InProgress),
+        ("IDLE", InteractionStatus.Idle),
+        ("REQUIRES_ACTION", InteractionStatus.Unspecified),
+        ("FUTURE_VALUE", InteractionStatus.Unspecified),
+      };
+
+      foreach (var statusCase in statusCases)
+      {
+        var rawFrame = new Dictionary<string, object>
+        {
+          { "serverContent", new Dictionary<string, object> {
+            { "turnComplete", true },
+            { "interactionStatus", statusCase.Wire }
+          } }
+        };
+        AssertType($"round-trip ({statusCase.Wire})",
+            Json.Deserialize(Json.Serialize(rawFrame)),
+            out Dictionary<string, object> parsedFrame);
+        LiveSessionResponse? resp = LiveSessionResponse.FromJson(parsedFrame);
+        Assert($"Expected response for {statusCase.Wire}", resp.HasValue);
+        AssertType($"LiveSessionContent ({statusCase.Wire})", resp.Value.Message, out LiveSessionContent content);
+        AssertEq($"TurnComplete ({statusCase.Wire})", content.TurnComplete, true);
+        AssertEq($"InteractionStatus ({statusCase.Wire})",
+            content.InteractionStatus, (InteractionStatus?)statusCase.Expected);
+      }
+
+      // 4. Combined voiceActivity + serverContent frame via FromJsonFrames
+      var combinedRaw = new Dictionary<string, object>
+      {
+        { "voiceActivity", new Dictionary<string, object> {
+          { "type", "ACTIVITY_END" },
+          { "audioOffset", "2.000s" }
+        } },
+        { "serverContent", new Dictionary<string, object> {
+          { "turnComplete", true },
+          { "interactionStatus", "IN_PROGRESS" }
+        } }
+      };
+      var frames = LiveSessionResponse.FromJsonFrames(Json.Serialize(combinedRaw)).ToList();
+      AssertEq("FromJsonFrames count with interactionStatus", frames.Count, 2);
+      AssertType("frames[0] VoiceActivity", frames[0].Message, out LiveSessionVoiceActivity va);
+      AssertEq("frames[0] Type", va.Type, LiveSessionVoiceActivity.VoiceActivityType.ActivityEnd);
+      AssertType("frames[1] LiveSessionContent", frames[1].Message, out LiveSessionContent combinedContent);
+      AssertEq("frames[1] TurnComplete", combinedContent.TurnComplete, true);
+      AssertEq("frames[1] InteractionStatus",
+          combinedContent.InteractionStatus, (InteractionStatus?)InteractionStatus.InProgress);
+
+      // 5. Non-string interactionStatus throws InvalidCastException
+      bool caughtInvalidCast = false;
+      try
+      {
+        LiveSessionResponse.FromJson("{\"serverContent\": {\"interactionStatus\": 42}}");
+      }
+      catch (InvalidCastException)
+      {
+        caughtInvalidCast = true;
+      }
+      Assert("Should throw InvalidCastException for non-string interactionStatus", caughtInvalidCast);
+
+      return Task.CompletedTask;
+    }
+
+    Task InternalTestLiveSessionShouldEndReceiveStream()
+    {
+      AssertEq("default LiveSessionContent ShouldEndReceiveStream",
+          default(LiveSessionContent).ShouldEndReceiveStream, false);
+
+      var cases = new (string Label, bool TurnComplete, string StatusWire, bool ExpectedEnd)[]
+      {
+        ("turnComplete=false, status=null", false, null, false),
+        ("turnComplete=false, status=IDLE", false, "IDLE", false),
+        ("turnComplete=false, status=IN_PROGRESS", false, "IN_PROGRESS", false),
+        ("turnComplete=true, status=null", true, null, true),
+        ("turnComplete=true, status=UNSPECIFIED", true, "INTERACTION_STATUS_UNSPECIFIED", true),
+        ("turnComplete=true, status=IDLE", true, "IDLE", true),
+        ("turnComplete=true, status=IN_PROGRESS", true, "IN_PROGRESS", false),
+      };
+
+      foreach (var testCase in cases)
+      {
+        var serverContentDict = new Dictionary<string, object>
+        {
+          { "turnComplete", testCase.TurnComplete }
+        };
+        if (testCase.StatusWire != null)
+        {
+          serverContentDict["interactionStatus"] = testCase.StatusWire;
+        }
+        var rawFrame = new Dictionary<string, object>
+        {
+          { "serverContent", serverContentDict }
+        };
+        AssertType($"round-trip ({testCase.Label})",
+            Json.Deserialize(Json.Serialize(rawFrame)),
+            out Dictionary<string, object> parsedFrame);
+        LiveSessionResponse? resp = LiveSessionResponse.FromJson(parsedFrame);
+        Assert($"Expected response for {testCase.Label}", resp.HasValue);
+        AssertType($"LiveSessionContent ({testCase.Label})",
+            resp.Value.Message, out LiveSessionContent content);
+        AssertEq($"ShouldEndReceiveStream ({testCase.Label})",
+            content.ShouldEndReceiveStream, testCase.ExpectedEnd);
+      }
+
+      // Multi-frame sequence: intermediate IN_PROGRESS turnComplete stays open until IDLE.
+      string[] wireFrames = new[]
+      {
+        "{\"serverContent\": {\"turnComplete\": false}}",
+        "{\"serverContent\": {\"turnComplete\": true, \"interactionStatus\": \"IN_PROGRESS\"}}",
+        "{\"serverContent\": {\"turnComplete\": true, \"interactionStatus\": \"IDLE\"}}",
+        "{\"serverContent\": {\"turnComplete\": true}}",
+      };
+      var yielded = new List<LiveSessionContent>();
+      bool ended = false;
+      foreach (string wireFrame in wireFrames)
+      {
+        foreach (LiveSessionResponse response in LiveSessionResponse.FromJsonFrames(wireFrame))
+        {
+          AssertType("stream frame LiveSessionContent", response.Message, out LiveSessionContent content);
+          yielded.Add(content);
+          if (content.ShouldEndReceiveStream)
+          {
+            ended = true;
+            break;
+          }
+        }
+        if (ended)
+        {
+          break;
+        }
+      }
+      Assert("Expected stream to end on IDLE turnComplete", ended);
+      AssertEq("Yielded frame count", yielded.Count, 3);
+      AssertEq("Intermediate frame TurnComplete", yielded[1].TurnComplete, true);
+      AssertEq("Intermediate frame InteractionStatus",
+          yielded[1].InteractionStatus, (InteractionStatus?)InteractionStatus.InProgress);
+      AssertEq("Final frame InteractionStatus",
+          yielded[2].InteractionStatus, (InteractionStatus?)InteractionStatus.Idle);
 
       return Task.CompletedTask;
     }

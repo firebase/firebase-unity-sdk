@@ -23,6 +23,55 @@ using Firebase.AI.Internal;
 namespace Firebase.AI
 {
   /// <summary>
+  /// Specifies the execution behavior of a <see cref="FunctionDeclaration"/> in a Live session.
+  ///
+  /// > Warning: Non-blocking function calling in the Live API is in Public Preview, which means
+  /// that the feature is not subject to any SLA or deprecation policy and could change in
+  /// backwards-incompatible ways.
+  /// </summary>
+  public enum LiveFunctionBehavior
+  {
+    /// <summary>
+    /// Blocking execution. The model waits to receive the
+    /// <see cref="ModelContent.FunctionResponsePart"/> before continuing conversation generation.
+    /// Not supported by all models.
+    /// </summary>
+    Blocking,
+    /// <summary>
+    /// Non-blocking (asynchronous) execution. The model does not pause generation while waiting for
+    /// the <see cref="ModelContent.FunctionResponsePart"/> and can continue speaking or reasoning
+    /// while the client executes the function in the background.
+    /// </summary>
+    NonBlocking,
+  }
+
+  /// <summary>
+  /// Specifies how a non-blocking <see cref="ModelContent.FunctionResponsePart"/> is scheduled in
+  /// a Live session.
+  ///
+  /// > Warning: Non-blocking function calling in the Live API is in Public Preview, which means
+  /// that the feature is not subject to any SLA or deprecation policy and could change in
+  /// backwards-incompatible ways.
+  /// </summary>
+  public enum FunctionResponseScheduling
+  {
+    /// <summary>
+    /// Only add the result to the conversation context without interrupting or triggering speech.
+    /// </summary>
+    Silent,
+    /// <summary>
+    /// Add the result to the conversation context and prompt the model to respond once ongoing
+    /// generation finishes.
+    /// </summary>
+    WhenIdle,
+    /// <summary>
+    /// Add the result to the conversation context, immediately interrupt ongoing generation, and
+    /// prompt the model to respond.
+    /// </summary>
+    Interrupt,
+  }
+
+  /// <summary>
   /// Structured representation of a function declaration.
   ///
   /// This `FunctionDeclaration` is a representation of a block of code that can be used
@@ -42,6 +91,7 @@ namespace Firebase.AI
     private string Description { get; }
     private Schema Parameters { get; }
     private JsonSchema JsonParameters { get; }
+    private LiveFunctionBehavior? Behavior { get; }
 
     /// <summary>
     /// Constructs a new `FunctionDeclaration`.
@@ -52,14 +102,18 @@ namespace Firebase.AI
     /// <param name="parameters">Describes the parameters to this function.</param>
     /// <param name="optionalParameters">The names of parameters that may be omitted by the model
     ///   in function calls; by default, all parameters are considered required.</param>
+    /// <param name="behavior">Optional execution behavior for Live sessions (Public Preview). When
+    ///   `null`, omitted from requests so the server uses the model's default behavior.</param>
     public FunctionDeclaration(string name, string description,
         IDictionary<string, Schema> parameters,
-        IEnumerable<string> optionalParameters = null)
+        IEnumerable<string> optionalParameters = null,
+        LiveFunctionBehavior? behavior = null)
     {
       Name = name;
       Description = description;
       Parameters = Schema.Object(parameters, optionalParameters);
       JsonParameters = null;
+      Behavior = behavior;
     }
 
     /// <summary>
@@ -71,14 +125,18 @@ namespace Firebase.AI
     /// <param name="parameters">Describes the parameters to this function.</param>
     /// <param name="optionalParameters">The names of parameters that may be omitted by the model
     ///   in function calls; by default, all parameters are considered required.</param>
+    /// <param name="behavior">Optional execution behavior for Live sessions (Public Preview). When
+    ///   `null`, omitted from requests so the server uses the model's default behavior.</param>
     public FunctionDeclaration(string name, string description,
         IDictionary<string, JsonSchema> parameters,
-        IEnumerable<string> optionalParameters = null)
+        IEnumerable<string> optionalParameters = null,
+        LiveFunctionBehavior? behavior = null)
     {
       Name = name;
       Description = description;
       Parameters = null;
       JsonParameters = JsonSchema.Object(parameters, optionalParameters);
+      Behavior = behavior;
     }
 
     /// <summary>
@@ -100,6 +158,10 @@ namespace Firebase.AI
       {
         json["parameters"] = Parameters.ToJson();
       }
+      if (Behavior.HasValue)
+      {
+        json["behavior"] = Behavior.Value.LiveFunctionBehaviorToString();
+      }
 
       return json;
     }
@@ -120,9 +182,12 @@ namespace Firebase.AI
     /// <param name="callable">The delegate that will be called automatically when requested by the model.</param>
     /// <param name="description">A brief description of the function.</param>
     /// <param name="name">Optional name to use for the function, used to overwrite the delegate name.</param>
+    /// <param name="behavior">Optional execution behavior for Live sessions (Public Preview). When
+    ///   `null`, omitted from requests so the server uses the model's default behavior.</param>
     public AutoFunctionDeclaration(Delegate callable, string description,
-        string name = null)
-        : base(callable, description, name)
+        string name = null,
+        LiveFunctionBehavior? behavior = null)
+        : base(callable, description, name, behavior)
     { }
   }
 
@@ -546,11 +611,13 @@ namespace Firebase.AI
     internal string Name { get; }
     internal string Description { get; }
     internal JsonSchema Parameters { get; }
+    internal LiveFunctionBehavior? Behavior { get; }
 
     internal Delegate Callable { get; }
 
     public BaseAutoFunctionDeclaration(Delegate callable, string description,
-        string name = null)
+        string name = null,
+        LiveFunctionBehavior? behavior = null)
     {
       if (callable == null)
       {
@@ -574,6 +641,7 @@ namespace Firebase.AI
       }
       Parameters = JsonSchema.Object(parameters, optionalParameters);
 
+      Behavior = behavior;
       Callable = callable;
     }
 
@@ -588,6 +656,10 @@ namespace Firebase.AI
         { "parametersJsonSchema", Parameters.ToJson() }
       };
       json.AddIfHasValue("description", Description);
+      if (Behavior.HasValue)
+      {
+        json["behavior"] = Behavior.Value.LiveFunctionBehaviorToString();
+      }
 
       return json;
     }
