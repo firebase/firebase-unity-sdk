@@ -308,8 +308,19 @@ namespace Firebase.AI
     }
 
     /// <summary>
-    /// Receives a stream of responses from the server. Having multiple of these ongoing will result in unexpected behavior.
-    /// Closes upon receiving a TurnComplete from the server.
+    /// Receives a stream of responses from the server. Having multiple of these ongoing will result
+    /// in unexpected behavior.
+    /// Ends the current stream upon receiving a <see cref="LiveSessionContent"/> with
+    /// <see cref="LiveSessionContent.TurnComplete"/> set to `true` (without closing the underlying
+    /// WebSocket connection), unless <see cref="LiveSessionContent.InteractionStatus"/> is
+    /// <see cref="InteractionStatus.InProgress"/>. When an intermediate
+    /// <see cref="LiveSessionContent.TurnComplete"/> arrives with
+    /// <see cref="InteractionStatus.InProgress"/> (for example, while background reasoning or
+    /// asynchronous tool execution continues), the frame is yielded and the stream continues
+    /// receiving until a <see cref="LiveSessionContent.TurnComplete"/> is received whose
+    /// <see cref="LiveSessionContent.InteractionStatus"/> is not
+    /// <see cref="InteractionStatus.InProgress"/> (such as <see cref="InteractionStatus.Idle"/> or
+    /// `null`).
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A stream of `LiveContentResponse`s from the backend.</returns>
@@ -386,9 +397,9 @@ namespace Firebase.AI
             {
               yield return response;
 
-              // On receiving TurnComplete we close the ongoing connection.
+              // End the current receive stream on TurnComplete unless the interaction is still in progress.
               if (response.Message is LiveSessionContent serverContent &&
-                  serverContent.TurnComplete)
+                  serverContent.ShouldEndReceiveStream)
               {
                 turnCompleted = true;
                 break;

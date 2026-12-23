@@ -29,6 +29,27 @@ namespace Firebase.AI.Internal
         _ => throw new System.ArgumentOutOfRangeException(nameof(modality), "Unsupported Modality type")
       };
     }
+
+    public static string LiveFunctionBehaviorToString(this LiveFunctionBehavior behavior)
+    {
+      return behavior switch
+      {
+        LiveFunctionBehavior.Blocking => "BLOCKING",
+        LiveFunctionBehavior.NonBlocking => "NON_BLOCKING",
+        _ => throw new System.ArgumentOutOfRangeException(nameof(behavior), "Unsupported LiveFunctionBehavior type")
+      };
+    }
+
+    public static string FunctionResponseSchedulingToString(this FunctionResponseScheduling scheduling)
+    {
+      return scheduling switch
+      {
+        FunctionResponseScheduling.Silent => "SILENT",
+        FunctionResponseScheduling.WhenIdle => "WHEN_IDLE",
+        FunctionResponseScheduling.Interrupt => "INTERRUPT",
+        _ => throw new System.ArgumentOutOfRangeException(nameof(scheduling), "Unsupported FunctionResponseScheduling type")
+      };
+    }
   }
 
 }
