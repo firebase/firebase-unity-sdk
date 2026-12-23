@@ -41,6 +41,7 @@ permissions:
 jobs:
   build_desktop:
     name: build-linux-unity${{inputs.unity_version}}-CPP${{ inputs.firebase_cpp_sdk_version }}
+    # Pinned to ubuntu-22.04 intentionally for the glibc 2.35 / GLIBCXX_3.4.30 floor.
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -122,6 +123,25 @@ jobs:
             echo "Fail to create documentation_sources zip."
             exit 1
           fi
+
+      - name: Check Linux GLIBC/GLIBCXX version floor and DT_NEEDED
+        shell: bash
+        run: |
+          python scripts/gha/check_linux_abi.py \
+            --max-glibc=2.35 \
+            --max-glibcxx=3.4.30 \
+            --check-host-glibc \
+            --shared-only \
+            --allowed-needed-regex='FirebaseCppApp-.*\.so' \
+            --allowed-needed-regex='libc\.so\.6' \
+            --allowed-needed-regex='libm\.so\.6' \
+            --allowed-needed-regex='libgcc_s\.so\.1' \
+            --allowed-needed-regex='libstdc\+\+\.so\.6' \
+            --allowed-needed-regex='ld-linux-x86-64\.so\.2' \
+            --allowed-needed-regex='libz\.so\.1' \
+            --allowed-needed-regex='libsecret-1\.so\.0' \
+            --allowed-needed-regex='libglib-2\.0\.so\.0' \
+            linux_unity/*Linux.zip
 
       - name: Upload Build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
