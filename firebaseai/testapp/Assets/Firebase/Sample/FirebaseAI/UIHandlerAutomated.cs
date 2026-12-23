@@ -223,6 +223,7 @@ namespace Firebase.Sample.FirebaseAI
         InternalTestRealtimeInputConfigSerialization,
         InternalTestLiveSessionVoiceActivityParsing,
         InternalTestLiveSessionResponseUsageMetadata,
+        InternalTestPartThoughtSignatureSerialization,
       };
 
       // Create the set of tests, combining the above lists.
@@ -2651,6 +2652,137 @@ namespace Firebase.Sample.FirebaseAI
       Assert("combinedFrames[1] should be LiveSessionContent", combinedFrames[1].Message is LiveSessionContent);
       Assert("combinedFrames[1].UsageMetadata should not be null", combinedFrames[1].UsageMetadata.HasValue);
       AssertEq("combinedFrames[1].UsageMetadata.CandidatesTokenCount", combinedFrames[1].UsageMetadata.Value.CandidatesTokenCount, 7);
+
+      return Task.CompletedTask;
+    }
+
+    // Unit test for public ThoughtSignature getters, constructors, ToJson, and FromJson round-trip across Part types.
+    Task InternalTestPartThoughtSignatureSerialization()
+    {
+      var textPart = new ModelContent.TextPart("hello", thoughtSignature: "sig-text");
+      var inlinePart = new ModelContent.InlineDataPart(
+          "image/png", new byte[] { 1, 2, 3 }, thoughtSignature: "sig-inline");
+      var filePart = new ModelContent.FileDataPart(
+          "image/jpeg", new System.Uri("gs://bucket/img.jpg"), thoughtSignature: "sig-file");
+      var fnCallPart = new ModelContent.FunctionCallPart(
+          "getWeather",
+          new Dictionary<string, object> { { "city", "MTV" } },
+          id: "call-1",
+          thoughtSignature: "sig-fc");
+      var execCodePart = new ModelContent.ExecutableCodePart(
+          ModelContent.ExecutableCodePart.CodeLanguage.Python,
+          "print(1)",
+          thoughtSignature: "sig-exec");
+      var execResultPart = new ModelContent.CodeExecutionResultPart(
+          ModelContent.CodeExecutionResultPart.ExecutionOutcome.Ok,
+          "1",
+          thoughtSignature: "sig-result");
+
+      AssertEq("TextPart.ThoughtSignature", textPart.ThoughtSignature, "sig-text");
+      AssertEq("InlineDataPart.ThoughtSignature", inlinePart.ThoughtSignature, "sig-inline");
+      AssertEq("FileDataPart.ThoughtSignature", filePart.ThoughtSignature, "sig-file");
+      AssertEq("FunctionCallPart.ThoughtSignature", fnCallPart.ThoughtSignature, "sig-fc");
+      AssertEq("ExecutableCodePart.ThoughtSignature", execCodePart.ThoughtSignature, "sig-exec");
+      AssertEq("CodeExecutionResultPart.ThoughtSignature", execResultPart.ThoughtSignature, "sig-result");
+
+      var content = new ModelContent(
+          "model",
+          textPart,
+          inlinePart,
+          filePart,
+          fnCallPart,
+          execCodePart,
+          execResultPart);
+      var wireJson = Json.Deserialize(Json.Serialize(content.ToJson())) as Dictionary<string, object>;
+      Assert("wireJson is null", wireJson != null);
+      var roundTripped = ModelContent.FromJson(wireJson);
+      var rtParts = roundTripped.Parts.ToList();
+      AssertEq("RoundTripped Parts count", rtParts.Count, 6);
+      AssertEq("RT TextPart sig", ((ModelContent.TextPart)rtParts[0]).ThoughtSignature, "sig-text");
+      AssertEq("RT InlineDataPart sig", ((ModelContent.InlineDataPart)rtParts[1]).ThoughtSignature, "sig-inline");
+      AssertEq("RT FileDataPart sig", ((ModelContent.FileDataPart)rtParts[2]).ThoughtSignature, "sig-file");
+      AssertEq("RT FileDataPart uri", ((ModelContent.FileDataPart)rtParts[2]).Uri.AbsoluteUri, "gs://bucket/img.jpg");
+      var parsedFc = (ModelContent.FunctionCallPart)rtParts[3];
+      AssertEq("RT FunctionCallPart sig", parsedFc.ThoughtSignature, "sig-fc");
+      AssertEq("RT ExecutableCodePart sig", ((ModelContent.ExecutableCodePart)rtParts[4]).ThoughtSignature, "sig-exec");
+      AssertEq("RT CodeExecutionResultPart sig", ((ModelContent.CodeExecutionResultPart)rtParts[5]).ThoughtSignature, "sig-result");
+
+      // Direct getter-to-constructor replay compiles cleanly with IReadOnlyDictionary<string, object> Args.
+      var replayedFc = new ModelContent.FunctionCallPart(
+          parsedFc.Name, parsedFc.Args, parsedFc.Id, parsedFc.ThoughtSignature);
+      AssertEq("Replayed FunctionCallPart.Name", replayedFc.Name, "getWeather");
+      AssertEq("Replayed FunctionCallPart.Id", replayedFc.Id, "call-1");
+      AssertEq("Replayed FunctionCallPart.ThoughtSignature", replayedFc.ThoughtSignature, "sig-fc");
+      AssertEq("Replayed FunctionCallPart.Args[city]", replayedFc.Args["city"], "MTV");
+      var replayedFcWire = Json.Deserialize(
+          Json.Serialize(new ModelContent("model", replayedFc).ToJson())) as Dictionary<string, object>;
+      var replayedFcRt = (ModelContent.FunctionCallPart)ModelContent.FromJson(replayedFcWire).Parts.First();
+      AssertEq("Replayed FunctionCallPart RT Name", replayedFcRt.Name, "getWeather");
+      AssertEq("Replayed FunctionCallPart RT Id", replayedFcRt.Id, "call-1");
+      AssertEq("Replayed FunctionCallPart RT ThoughtSignature", replayedFcRt.ThoughtSignature, "sig-fc");
+      AssertEq("Replayed FunctionCallPart RT Args[city]", replayedFcRt.Args["city"], "MTV");
+
+      // Null args yields an empty Args dictionary and caller dictionary mutations do not affect Args.
+      var nullArgsFc = new ModelContent.FunctionCallPart("ping", null, id: "call-null", thoughtSignature: "sig-null");
+      Assert("nullArgsFc.Args should be empty non-null", nullArgsFc.Args != null && nullArgsFc.Args.Count == 0);
+      var mutableArgs = new Dictionary<string, object> { { "k", "v1" } };
+      var copiedFc = new ModelContent.FunctionCallPart("check", mutableArgs);
+      mutableArgs["k"] = "v2";
+      mutableArgs["extra"] = 1;
+      AssertEq("copiedFc.Args[k]", copiedFc.Args["k"], "v1");
+      AssertEq("copiedFc.Args.Count", copiedFc.Args.Count, 1);
+
+      var fnResponseContent = new ModelContent(
+          "user",
+          new ModelContent.FunctionResponsePart(
+              "getWeather",
+              new Dictionary<string, object> { { "temp", 72 } },
+              id: "call-1"));
+      var fnResponseJson = (fnResponseContent.ToJson()["parts"] as List<Dictionary<string, object>>)[0];
+      Assert("FunctionResponsePart omits thoughtSignature", !fnResponseJson.ContainsKey("thoughtSignature"));
+
+      // null thoughtSignature is omitted on the wire; empty string "" is passed through.
+      var nullSigPart = new ModelContent.TextPart("plain");
+      var nullSigJson = ((ModelContent.Part)nullSigPart).ToJson();
+      Assert("null thoughtSignature should be omitted", !nullSigJson.ContainsKey("thoughtSignature"));
+
+      var emptySigContent = new ModelContent("model", new ModelContent.TextPart("empty-sig", thoughtSignature: ""));
+      var emptySigWire = Json.Deserialize(Json.Serialize(emptySigContent.ToJson())) as Dictionary<string, object>;
+      var emptySigPartJson = (emptySigWire["parts"] as List<object>)[0] as Dictionary<string, object>;
+      Assert("empty thoughtSignature key should be preserved", emptySigPartJson.ContainsKey("thoughtSignature"));
+      AssertEq("empty thoughtSignature wire value", emptySigPartJson["thoughtSignature"], "");
+      var emptySigRt = ModelContent.FromJson(emptySigWire);
+      AssertEq("RT empty thoughtSignature", ((ModelContent.TextPart)emptySigRt.Parts.First()).ThoughtSignature, "");
+
+      // FileDataPart with missing mimeType defaults to ""; malformed/missing fileUri parts are skipped gracefully.
+      string fileDataEdgeJson = @"
+      {
+        ""role"": ""model"",
+        ""parts"": [
+          {
+            ""fileData"": { ""fileUri"": ""https://example.com/files/doc.pdf"" },
+            ""thoughtSignature"": ""sig-no-mime""
+          },
+          {
+            ""fileData"": { ""mimeType"": ""image/png"", ""fileUri"": ""://malformed-uri"" }
+          },
+          {
+            ""fileData"": { ""mimeType"": ""image/png"" }
+          },
+          {
+            ""text"": ""after-malformed""
+          }
+        ]
+      }";
+      var edgeContent = ModelContent.FromJson(Json.Deserialize(fileDataEdgeJson) as Dictionary<string, object>);
+      var edgeParts = edgeContent.Parts.ToList();
+      AssertEq("edgeParts.Count (malformed/missing fileUri skipped)", edgeParts.Count, 2);
+      AssertType("edgeParts[0]", edgeParts[0], out ModelContent.FileDataPart noMimeFilePart);
+      AssertEq("noMimeFilePart.MimeType", noMimeFilePart.MimeType, "");
+      AssertEq("noMimeFilePart.Uri", noMimeFilePart.Uri.AbsoluteUri, "https://example.com/files/doc.pdf");
+      AssertEq("noMimeFilePart.ThoughtSignature", noMimeFilePart.ThoughtSignature, "sig-no-mime");
+      AssertType("edgeParts[1]", edgeParts[1], out ModelContent.TextPart afterMalformed);
+      AssertEq("afterMalformed.Text", afterMalformed.Text, "after-malformed");
 
       return Task.CompletedTask;
     }
