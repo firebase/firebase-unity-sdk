@@ -136,17 +136,24 @@ public:
                            TokenReceivedCallback tokenCallback,
                            RegistrationReceivedCallback registrationCallback,
                            UnregistrationReceivedCallback unregistrationCallback) {
-    MutexLock lock(g_mutex);
     ListenerImpl *new_listener = (messageCallback || tokenCallback ||
                                   registrationCallback || unregistrationCallback) ?
         new ListenerImpl : nullptr;
+    // Do not hold g_mutex while calling SetListener():
+    // firebase::messaging::SetListener() acquires ListenerLock(), while
+    // NotifyListenerOn*() acquires ListenerLock() and calls ListenerImpl::On*()
+    // which acquires g_mutex. Holding g_mutex across SetListener() causes an
+    // AB-BA deadlock.
     Listener *previous_listener = SetListener(new_listener);
-    g_message_received_callback = messageCallback;
-    g_token_received_callback = tokenCallback;
-    g_registration_received_callback = registrationCallback;
-    g_unregistration_received_callback = unregistrationCallback;
+    {
+      MutexLock lock(g_mutex);
+      g_message_received_callback = messageCallback;
+      g_token_received_callback = tokenCallback;
+      g_registration_received_callback = registrationCallback;
+      g_unregistration_received_callback = unregistrationCallback;
+      g_listener = new_listener;
+    }
     if (previous_listener) delete previous_listener;
-    g_listener = new_listener;
   }
 
   // Enables / disables listener callbacks.  When a callback is disabled,
